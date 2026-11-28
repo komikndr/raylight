@@ -1146,7 +1146,7 @@ class XFuserKSamplerAdvanced:
 
         try:
             results = _gather_with_progress(futures, ray_actors)
-        except Exception as exc:
+        except (Exception, comfy.model_management.InterruptProcessingException) as exc:
             _clear_ray_worker_vram_after_sampling(ray_actors, force=True)
             _retire_actors_after_fatal(ray_actors, exc)
             raise

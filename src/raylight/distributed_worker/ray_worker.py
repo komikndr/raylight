@@ -17,7 +17,7 @@ from torch.distributed.fsdp import FSDPModule
 import ray
 
 import comfy.patcher_extension as pe
-from comfy import model_base, model_management
+from comfy import model_base, model_management, model_prefetch
 
 from raylight.distributed_modules.usp import USPInjectRegistry
 from raylight.diffusion_models.minimax.fp16_support import minimax_precision_loading
@@ -739,9 +739,9 @@ class RayWorker:
         """
         import comfy.model_management as comfy_model_management
 
-        cleanup_vbar_casts = getattr(comfy_model_management, "cleanup_vbar_casts", None)
-        if cleanup_vbar_casts is not None:
-            cleanup_vbar_casts()
+        cleanup_prefetch_queues = getattr(model_prefetch, "cleanup_prefetch_queues", None)
+        if cleanup_prefetch_queues is not None:
+            cleanup_prefetch_queues()
 
         try:
             comfy_model_management.unload_all_models()

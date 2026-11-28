@@ -581,7 +581,7 @@ def _gather_with_progress(futures, ray_actors=None, *, independent=False, progre
                     preview = ("JPEG", image, 512) if image is not None else None
                 pbar.update_absolute(min(value, total), total, preview)
         return ray.get(futures)
-    except Exception as error:
+    except (Exception, comfy.model_management.InterruptProcessingException) as error:
         if independent:
             progress.request_cancel()
             # Independent tasks can be at different chunk boundaries. One reply
@@ -599,10 +599,7 @@ def _gather_with_progress(futures, ray_actors=None, *, independent=False, progre
         #Leaving now only stops the host waiting; the workers would sample to the
         #end on a result nobody reads, holding the devices for the whole render.
         progress.request_cancel()
-        #A cancel is cooperative: it is noticed at a block boundary, so it only
-        #reaches a worker that is still running. Whoever answers within the drain
-        #unwound properly and stays usable - comfy ends the allocation graph even
-        #when the forward leaves by exception, so the pool is still warm.
+        #Wait for cooperative cancellation before the sampler clears worker VRAM.
         stuck = _drain(futures, max(checkpoints) if checkpoints else 0.0)
         if stuck and ray_actors is not None:
             #Whoever did not answer was not running to begin with. Nothing said
