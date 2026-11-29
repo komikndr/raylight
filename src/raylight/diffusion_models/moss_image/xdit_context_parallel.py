@@ -1,3 +1,5 @@
+from functools import partial
+
 import torch
 
 import comfy.model_prefetch
@@ -11,20 +13,24 @@ from xfuser.core.distributed import (
 )
 
 import raylight.distributed_modules.attention as xfuser_attn
+from raylight.distributed_modules.checkpoint_attention import ulysses_checkpoint_attention
 from ..utils import pad_to_world_size
 
 
 xfuser_optimized_attention = xfuser_attn.make_xfuser_attention(xfuser_attn.get_attn_type(), xfuser_attn.get_sync_ulysses())
 
 
-def usp_attention(original_attention, q, k, v, heads, transformer_options={}, **kwargs):
-    return xfuser_optimized_attention(q, k, v, heads, transformer_options=transformer_options, key_lengths=transformer_options["raylight_key_lengths"], **kwargs)
+def usp_attention(original_attention, q, k, v, heads, transformer_options={}, *, preferred_attention=None, **kwargs):
+    lengths = transformer_options["raylight_key_lengths"]
+    if preferred_attention is not None:
+        return ulysses_checkpoint_attention(q, k, v, heads, lengths[0], preferred_attention, transformer_options, **kwargs)
+    return xfuser_optimized_attention(q, k, v, heads, transformer_options=transformer_options, key_lengths=lengths, **kwargs)
 
 
 def usp_moss_forward(self, x, timestep, context, transformer_options={}, ref_latents=[], ref_latents_method=None, ref_kv=None, context_attention_bias=None, **kwargs):
-    if self.raylight_native_attention or "optimized_attention_override" in transformer_options:
-        # checkpoint-selected attention or a caller override already owns the
-        # attention hop: run the full native forward on every rank instead of sharding
+    # The checkpoint-aware exchange handles a single unmasked Q/K/V stream.
+    if (self.raylight_native_attention or "optimized_attention_override" in transformer_options
+            or (self.raylight_checkpoint_attention and (ref_latents or ref_kv is not None or context_attention_bias is not None))):
         return MOSSImage._forward(
             self, x, timestep, context, transformer_options,
             ref_latents=ref_latents, ref_latents_method=ref_latents_method,
@@ -85,12 +91,15 @@ def usp_moss_forward(self, x, timestep, context, transformer_options={}, ref_lat
     blocks_replace = transformer_options.get("patches_replace", {}).get("dit", {})
     transformer_options["total_blocks"] = len(self.layers)
     transformer_options["block_type"] = "single"
-    transformer_options["optimized_attention_override"] = usp_attention
     prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), device, transformer_options)
     comfy.model_prefetch.malloc_graph_begin(device)
     for i, block in enumerate(self.layers):
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, dtype, malloc_scope="block")
         transformer_options["block_index"] = i
+        transformer_options["optimized_attention_override"] = (
+            partial(usp_attention, preferred_attention=block.comfy_attention)
+            if block.comfy_attention.method == "comfy_kitchen_int8" else usp_attention
+        )
         if ("single_block", i) in blocks_replace:
             def block_wrap(args):
                 return {"img": block(args["img"], args["mod"], args["pe"], args["transformer_options"], ref, None if ref_kv is None else ref_kv[:, i])}

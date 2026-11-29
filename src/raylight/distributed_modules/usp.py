@@ -343,11 +343,14 @@ if hasattr(model_base, "Flux3"):
 
     @USPInjectRegistry.register(model_base.Flux3)
     def _inject_flux3(model_patcher, base_model, *args):
+        from xfuser.core.distributed import get_ring_parallel_world_size
+
         from ..diffusion_models.flux3.xdit_context_parallel import usp_block_forward, usp_flux3_forward
 
         model = base_model.diffusion_model
         blocks = list(model.content_mode_blocks["image"]) + list(model.single_blocks)
-        model.raylight_native_attention = any(block.comfy_attention.function is not None for block in blocks)
+        methods = {block.comfy_attention.method for block in blocks} - {None}
+        model.raylight_native_attention = bool(methods) and (methods != {"comfy_kitchen_int8"} or get_ring_parallel_world_size() > 1)
         for block in blocks:
             block.forward = types.MethodType(usp_block_forward, block)
         model._forward = types.MethodType(usp_flux3_forward, model)
@@ -486,10 +489,14 @@ if hasattr(model_base, "MOSSImage"):
 
     @USPInjectRegistry.register(model_base.MOSSImage)
     def _inject_moss_image(model_patcher, base_model, *args):
+        from xfuser.core.distributed import get_ring_parallel_world_size
+
         from ..diffusion_models.moss_image.xdit_context_parallel import usp_moss_forward
 
         model = base_model.diffusion_model
-        model.raylight_native_attention = any(block.comfy_attention.function is not None for block in model.layers)
+        methods = {block.comfy_attention.method for block in model.layers} - {None}
+        model.raylight_checkpoint_attention = bool(methods)
+        model.raylight_native_attention = model.raylight_checkpoint_attention and (methods != {"comfy_kitchen_int8"} or get_ring_parallel_world_size() > 1)
         model._forward = types.MethodType(usp_moss_forward, model)
 
 

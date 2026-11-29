@@ -1,3 +1,5 @@
+from functools import partial
+
 import torch
 
 import comfy.model_prefetch
@@ -7,6 +9,7 @@ from xfuser.core.distributed import get_sequence_parallel_rank, get_sequence_par
 
 from ..utils import pad_to_world_size
 import raylight.distributed_modules.attention as xfuser_attn
+from raylight.distributed_modules.checkpoint_attention import ulysses_checkpoint_attention
 
 
 xfuser_optimized_attention = xfuser_attn.make_xfuser_attention(xfuser_attn.get_attn_type(), xfuser_attn.get_sync_ulysses())
@@ -18,8 +21,10 @@ def _split_sequence(tensor):
     return tensor.chunk(get_sequence_parallel_world_size(), dim=1)[get_sequence_parallel_rank()].clone()
 
 
-def usp_attention(original_attention, q, k, v, heads, transformer_options={}, **kwargs):
+def usp_attention(original_attention, q, k, v, heads, transformer_options={}, *, preferred_attention=None, **kwargs):
     length = transformer_options[_SEQUENCE_LENGTH]
+    if preferred_attention is not None:
+        return ulysses_checkpoint_attention(q, k, v, heads, length, preferred_attention, transformer_options, **kwargs)
     return xfuser_optimized_attention(q, k, v, heads, transformer_options=transformer_options, key_lengths=(length,), **kwargs)
 
 
@@ -27,7 +32,10 @@ def usp_block_forward(self, x, spans, pe, transformer_options={}):
     if _SEQUENCE_LENGTH not in transformer_options:
         return Block.forward(self, x, spans, pe, transformer_options)
     transformer_options = transformer_options.copy()
-    transformer_options["optimized_attention_override"] = usp_attention
+    transformer_options["optimized_attention_override"] = (
+        partial(usp_attention, preferred_attention=self.comfy_attention)
+        if self.comfy_attention.method == "comfy_kitchen_int8" else usp_attention
+    )
     return Block.forward(self, x, spans, pe, transformer_options)
 
 
