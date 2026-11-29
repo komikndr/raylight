@@ -1,13 +1,18 @@
+from functools import partial
+
 import torch
 from xfuser.core.distributed import (
+    get_ring_parallel_world_size,
     get_sequence_parallel_rank,
     get_sequence_parallel_world_size,
     get_sp_group,
 )
 import raylight.distributed_modules.attention as xfuser_attn
+from raylight.distributed_modules.checkpoint_attention import ulysses_checkpoint_attention
 import comfy
 from ..utils import pad_to_world_size, shard_ranges
 from comfy.ldm.flux.math import apply_rope
+from comfy.ldm.lumina.model import JointAttention
 attn_type = xfuser_attn.get_attn_type()
 sync_ulysses = xfuser_attn.get_sync_ulysses()
 xfuser_optimized_attention = xfuser_attn.make_xfuser_attention(attn_type, sync_ulysses)
@@ -131,6 +136,10 @@ def usp_dit_forward(
     return -img
 
 
+def _checkpoint_attention(original_attention, q, k, v, heads, mask, *, length, preferred_attention, **kwargs):
+    return ulysses_checkpoint_attention(q, k, v, heads, length, preferred_attention, mask=mask, **kwargs)
+
+
 def usp_joint_attention_forward(
     self,
     x: torch.Tensor,
@@ -140,6 +149,27 @@ def usp_joint_attention_forward(
     *args,
     **kwargs,
 ) -> torch.Tensor:
+    preferred = self.comfy_attention
+    external_override = "optimized_attention_override" in transformer_options
+    if preferred.method is not None or external_override:
+        (length,) = transformer_options["raylight_key_lengths"]
+        if (preferred.method == "comfy_kitchen_int8" and x_mask is None
+                and not external_override and get_ring_parallel_world_size() == 1):
+            options = dict(transformer_options, optimized_attention_override=partial(
+                _checkpoint_attention, length=length, preferred_attention=preferred))
+            return JointAttention.forward(self, x, x_mask, freqs_cis, transformer_options=options)
+
+        # The native mask and external hooks describe the full sequence.
+        group = get_sp_group()
+        start = get_sequence_parallel_rank() * x.shape[1]
+        rows = x.shape[1]
+        full_x = group.all_gather(x.contiguous(), dim=1)[:, :length]
+        full_freqs = group.all_gather(freqs_cis.contiguous(), dim=1)[:, :length]
+        out = JointAttention.forward(self, full_x, x_mask, full_freqs, transformer_options=transformer_options)
+        if out.shape[1] != rows * group.world_size:
+            out = torch.nn.functional.pad(out, (0, 0, 0, rows * group.world_size - length))
+        return out[:, start:start + rows].contiguous()
+
     bsz, seqlen, _ = x.shape
 
     xq, xk, xv = torch.split(
