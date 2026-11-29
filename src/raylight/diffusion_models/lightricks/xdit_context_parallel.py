@@ -6,7 +6,7 @@ from xfuser.core.distributed import (
 )
 import raylight.distributed_modules.attention as xfuser_attn
 import comfy
-from comfy.ldm.lightricks.model import apply_rotary_emb
+from comfy.ldm.lightricks.model import CrossAttention, apply_rotary_emb
 from ..utils import pad_to_world_size
 
 attn_type = xfuser_attn.get_attn_type()
@@ -174,13 +174,19 @@ def usp_dit_forward(
     pe = self._prepare_positional_embeddings(pixel_coords, frame_rate, input_dtype)
     # ===================== SP SPLIT ====================== #
     x, x_orig = pad_group_to_world_size(x, dim=1)
-    context, context_orig = pad_group_to_world_size(context, dim=1)
+    # LTXV has one text stream. Keep masked keys on every rank so native
+    # cross-attention can apply the mask to each shard of video queries.
+    replicated_text = attention_mask is not None and torch.is_tensor(context)
+    if replicated_text:
+        context_orig = context.size(1)
+    else:
+        context, context_orig = pad_group_to_world_size(context, dim=1)
+        context = sp_chunk_group(context, sp_world_size, sp_rank, dim=1)
     key_lengths = (*x_orig, *context_orig) if isinstance(x_orig, (tuple, list)) else (x_orig, None, context_orig)
-    transformer_options = dict(transformer_options, raylight_stream_lengths=key_lengths)
+    transformer_options = dict(transformer_options, raylight_stream_lengths=key_lengths, raylight_replicated_text=replicated_text)
     pe = pad_and_split_pe(pe, dim=1, sp_world_size=sp_world_size, sp_rank=sp_rank)
 
     x = sp_chunk_group(x, sp_world_size, sp_rank, dim=1)
-    context = sp_chunk_group(context, sp_world_size, sp_rank, dim=1)
     timestep = process_usp_timestep(timestep, sp_rank, sp_world_size)
     if "prompt_timestep" in merged_args:
         merged_args["prompt_timestep"] = process_usp_timestep(merged_args["prompt_timestep"], sp_rank, sp_world_size)
@@ -197,6 +203,9 @@ def usp_dit_forward(
 
 
 def usp_cross_attn_forward(self, x, context=None, mask=None, pe=None, k_pe=None, transformer_options={}, *args, **kwargs):
+    if self.raylight_key_stream == 2 and transformer_options.get("raylight_replicated_text", False):
+        return CrossAttention.forward(self, x, context, mask, pe, k_pe, transformer_options)
+
     self_attn = context is None
     context = x if context is None else context
     v = self.to_v(context)
