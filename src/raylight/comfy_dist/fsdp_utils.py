@@ -8,6 +8,8 @@ import torch
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
 from comfy_kitchen.float_utils import from_blocked, to_blocked
+from comfy.ldm.lightricks.av_model import LTXAVModel
+from comfy.ldm.lightricks.model import FeedForward
 
 try:
     from comfy.quant_ops import QUANT_ALGOS, QuantizedTensor, get_layout_class
@@ -129,6 +131,13 @@ def collect_bottom_up_shard_order(model: torch.nn.Module) -> list[tuple[str, tor
     named = dict(model.named_modules())
     leaf_parents = _collect_leaf_parent_targets(model)
     all_targets = _add_ancestors_to_root(leaf_parents)
+    if isinstance(model, LTXAVModel):
+        # The optimized forward bypasses .net, so shard at FeedForward instead.
+        all_targets.difference_update(
+            f"{name}.net"
+            for name, module in named.items()
+            if isinstance(module, FeedForward)
+        )
     ordered_names = sorted(all_targets, key=_depth, reverse=True)
 
     out: list[tuple[str, torch.nn.Module]] = []
