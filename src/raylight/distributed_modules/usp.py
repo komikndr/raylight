@@ -339,6 +339,16 @@ if hasattr(model_base, "ChromaRadiance"):
         model.forward_orig = types.MethodType(usp_dit_forward, model)
 
 
+if hasattr(model_base, "Ideogram4"):
+
+    @USPInjectRegistry.register(model_base.Ideogram4)
+    def _inject_ideogram4(model_patcher, base_model, *args):
+        from ..diffusion_models.ideogram4.xdit_context_parallel import usp_backbone
+
+        model = base_model.diffusion_model
+        model._backbone = types.MethodType(usp_backbone, model)
+
+
 if hasattr(model_base, "Flux3"):
 
     @USPInjectRegistry.register(model_base.Flux3)
