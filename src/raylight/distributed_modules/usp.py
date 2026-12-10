@@ -442,6 +442,8 @@ if hasattr(model_base, "MiniMaxH3"):
 
     @USPInjectRegistry.register(model_base.MiniMaxH3)
     def _inject_minimax_h3(model_patcher, base_model, *args):
+        from comfy.ldm.minimax import model as minimax_model
+
         from ..comfy_dist.model_patcher import FSDPModelPatcher
         from ..comfy_dist.sd import FSDP_LORA_SIDECAR_ATTACHMENT
         from ..diffusion_models.minimax.xdit_context_parallel import usp_attn_forward, usp_block_forward, usp_dit_forward, usp_mlp_forward
@@ -453,12 +455,14 @@ if hasattr(model_base, "MiniMaxH3"):
         mlp_fp16 = options.mlp_fp16
         fp32_residual = options.fp32_residual
         chunk = options.mlp_chunk_tokens
+        auto_mlp_chunk_threshold = getattr(minimax_model, "MLP_CHUNK_TOKENS", None) if chunk <= 0 else None
         model.raylight_fp32_residual = fp32_residual
         for i, block in enumerate(model.blocks):
             block.attn.forward = types.MethodType(usp_attn_forward, block.attn)
             if attention_fp16 or mlp_fp16 or fp32_residual:
                 block.raylight_attention_fp16 = attention_fp16
                 block.raylight_mlp_fp16 = mlp_fp16
+                block.raylight_auto_mlp_chunk_threshold = auto_mlp_chunk_threshold
                 block.forward = types.MethodType(usp_block_forward, block)
             sidecar = f"diffusion_model.blocks.{i}.mlp.fc2" in sidecar_groups
             if mlp_fp16 or chunk > 0 or sidecar:

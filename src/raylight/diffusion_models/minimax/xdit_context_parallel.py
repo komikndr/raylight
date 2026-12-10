@@ -158,7 +158,13 @@ def usp_block_forward(self, x, t_emb, mod_segments, rope_freqs, transformer_opti
     h = _mod_scale_shift(self.norm2(x), sh_m, sc_m, mod_segments)
     if self.raylight_mlp_fp16:
         h = h.to(torch.float16)
-    return _mod_gate(x, g_m, self.mlp(h).to(x.dtype), mod_segments)
+    threshold = self.raylight_auto_mlp_chunk_threshold
+    if threshold is None or h.shape[0] <= threshold:
+        return _mod_gate(x, g_m, self.mlp(h).to(x.dtype), mod_segments)
+    out = h if h.dtype == x.dtype else torch.empty_like(x)
+    for hs, dst in zip(h.tensor_split(2), out.tensor_split(2)):
+        dst.copy_(self.mlp(hs))
+    return _mod_gate(x, g_m, out, mod_segments)
 
 
 def _mlp_branch(self, x):

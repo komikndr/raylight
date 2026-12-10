@@ -542,6 +542,16 @@ def report_progress(fn):
     return wrapper
 
 
+@contextlib.contextmanager
+def _sampling_ephemeral_models():
+    try:
+        yield
+    finally:
+        cleanup = getattr(model_management, "cleanup_ephemeral_models", None)
+        if cleanup is not None:
+            cleanup()
+
+
 def _with_sampling_patches(fn):
     @functools.wraps(fn)
     def wrapper(self, *args, sampling_patches=(), **kwargs):
@@ -1335,7 +1345,7 @@ class RayWorker:
         if self.local_rank == 0:
             disable_pbar = not comfy_utils.PROGRESS_BAR_ENABLED
 
-        with torch.no_grad():
+        with torch.no_grad(), _sampling_ephemeral_models():
             samples = guider.sample(
                 noise,
                 latent_image,
@@ -1434,7 +1444,7 @@ class RayWorker:
         if self.local_rank == 0:
             disable_pbar = not comfy_utils.PROGRESS_BAR_ENABLED
 
-        with torch.no_grad():
+        with torch.no_grad(), _sampling_ephemeral_models():
             samples = comfy_sample.sample_custom(
                 self.model,
                 noise,
@@ -1590,7 +1600,7 @@ class RayWorker:
         if self.local_rank == 0:
             disable_pbar = not comfy_utils.PROGRESS_BAR_ENABLED
 
-        with torch.no_grad():
+        with torch.no_grad(), _sampling_ephemeral_models():
             samples = comfy_sample.sample(
                 self.model,
                 noise,
