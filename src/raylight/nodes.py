@@ -653,13 +653,17 @@ class RayInitializer:
         if ray_cluster_address in _LOCAL_CLUSTER_ADDRESSES:
             _configure_raylight_ray_tmpdir(runtime_env_base)
 
+        # Bind these before the shutdown/cleanup calls below: the except
+        # block reads them, and an error inside ray.shutdown() would otherwise
+        # turn the handler itself into an UnboundLocalError that hides the
+        # real failure.
+        original_cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+        restricted_cuda_visible_devices = runtime_env_base.get("env_vars", {}).get("CUDA_VISIBLE_DEVICES")
         try:
             # Shut down so if comfy user try another workflow it will not cause error
             ray.shutdown()
             _wait_for_ray_workers_to_exit()
             _cleanup_ray_temp()
-            original_cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
-            restricted_cuda_visible_devices = runtime_env_base.get("env_vars", {}).get("CUDA_VISIBLE_DEVICES")
             if restricted_cuda_visible_devices is not None:
                 os.environ["CUDA_VISIBLE_DEVICES"] = restricted_cuda_visible_devices
             try:
