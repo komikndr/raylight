@@ -1636,8 +1636,10 @@ class RayControlNetApply:
 class RayVAELoader:
     """Load a VAE model into all Ray workers.
 
-    Loads the VAE on each worker's GPU from disk.  Used by RayControlNetApply
-    when the ControlNet requires a VAE (e.g. for encoding the control image).
+    Loads the VAE on each worker's GPU from disk. Feeds the distributed decode,
+    and RayControlNetApply when the ControlNet requires a VAE (e.g. for encoding
+    the control image). The second output is the same VAE for nodes on the host,
+    loaded there on demand.
     """
 
     @classmethod
@@ -1649,8 +1651,12 @@ class RayVAELoader:
             }
         }
 
-    RETURN_TYPES = ("RAY_VAE",)
-    RETURN_NAMES = ("ray_vae",)
+    RETURN_TYPES = ("RAY_VAE", "VAE")
+    RETURN_NAMES = ("ray_vae", "vae")
+    OUTPUT_TOOLTIPS = (
+        "The VAE as loaded in the workers, for the distributed decode and Ray ControlNet.",
+        "Host VAE for nodes such as a keyframe encoder. ComfyUI's RAM cache can trigger loading.",
+    )
     FUNCTION = "load_vae"
     CATEGORY = "Raylight"
 
@@ -1660,7 +1666,34 @@ class RayVAELoader:
         gpu_actors = ray_actors["workers"]
         ray.get([actor.ray_vae_loader.remote(vae_path) for actor in gpu_actors])
 
-        return (vae_path,)
+        return (vae_path, _LazyHostVAE(vae_name))
+
+
+class _LazyHostVAE:
+    """Load the host copy through ComfyUI when a node or the cache first accesses it."""
+
+    def __init__(self, vae_name):
+        self._vae_name = vae_name
+        self._vae = None
+
+    def _load(self):
+        if self._vae is None:
+            import nodes
+            self._vae, = nodes.VAELoader().load_vae(self._vae_name)
+        return self._vae
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._load(), name)
+
+    def __setattr__(self, name, value):
+        # nodes replace parts of a VAE in place (vae.patcher = ...); those must
+        # land on the loaded object the VAE's own methods read from
+        if name.startswith("_"):
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._load(), name, value)
 
 
 class Noise_RandomNoise:
@@ -1766,7 +1799,7 @@ class RayVAEDecodeDistributed:
             "required": {
                 "ray_actors": ("RAY_ACTORS", {"tooltip": "Ray Actor to submit the model into"}),
                 "samples": ("LATENT", {"tooltip": "Latent samples to decode."}),
-                "vae_name": (folder_paths.get_filename_list("vae"), {"tooltip": "Name of the VAE model to use for decoding."}),
+                "vae_name": (folder_paths.get_filename_list("vae"), {"tooltip": "VAE to use when ray_vae is not connected."}),
                 "tile_size": (
                     "INT",
                     {
@@ -1801,7 +1834,10 @@ class RayVAEDecodeDistributed:
                         "tooltip": "Retained for workflow compatibility; unused. Stock H3 temporal overlap is set by the VAE.",
                     },
                 ),
-            }
+            },
+            "optional": {
+                "ray_vae": ("RAY_VAE", {"tooltip": "Connect Load VAE (Ray) to override vae_name."}),
+            },
         }
 
     RETURN_TYPES = ("IMAGE",)
@@ -1811,11 +1847,11 @@ class RayVAEDecodeDistributed:
 
     # -- Komikndr
     # By default VAE on comfy already "Parallelized" through tiling, so just distributed the tiling to other rank
-    def ray_decode(self, ray_actors, vae_name, samples, tile_size, overlap=64, temporal_size=64, temporal_overlap=8):
+    def ray_decode(self, ray_actors, vae_name, samples, tile_size, overlap=64, temporal_size=64, temporal_overlap=8, ray_vae=None):
         gpu_actors = ray_actors["workers"]
         if not gpu_actors:
             raise ValueError("Distributed VAE (Ray) requires at least one Ray worker.")
-        vae_path = folder_paths.get_full_path_or_raise("vae", vae_name)
+        vae_path = ray_vae if ray_vae is not None else folder_paths.get_full_path_or_raise("vae", vae_name)
 
         with _decode_session(ray_actors):
             for actor in gpu_actors:
@@ -1823,7 +1859,14 @@ class RayVAEDecodeDistributed:
             decode_mode = _gather_with_progress(
                 [gpu_actors[0].ray_vae_decode_mode.remote()], ray_actors, independent=True, progress_reader=lambda: None
             )[0]
-            if decode_mode == "native" or (decode_mode == "temporal" and samples["samples"].shape[2] == 1):
+            still = decode_mode == "temporal" and samples["samples"].shape[2] == 1
+            if still and len(gpu_actors) > 1:
+                # a still is one chunk; the stock decoder spreads its rows of tiles instead
+                still = not _gather_with_progress(
+                    [gpu_actors[0].ray_vae_decode_splits_by_rows.remote(1, len(gpu_actors))], ray_actors,
+                    independent=True, progress_reader=lambda: None,
+                )[0]
+            if decode_mode == "native" or still:
                 image = _gather_with_progress(
                     [gpu_actors[0].ray_vae_decode_native.remote(samples)], ray_actors,
                     independent=True, progress_reader=lambda: decode_progress.read(["native"]),

@@ -13,7 +13,8 @@ Raylight. Using Ray Worker to manage multi GPU sampler setup. With XDiT-XFuser a
 - FLUX.3 USP: Add dedicated sequence parallelism with native block operations, reference-image handling, and CFG integration.
 - MiniMax H3 optimization: Add FP16 attention/MLP, FP32 residuals, token chunking, and local embedding/output-head computation. (credit: Kanislo)
 - MiniMax Fun ControlNet: Add Raylight integration with correct full-sequence control metadata. (credit: Kanislo)
-- Temporal VAE decoding: Distribute stock H3 temporal chunks across workers; retain native decoding for stills and Sol-H3-VAE. (credit: Kanislo)
+- Distributed VAE decoding: Split stock H3 videos by temporal chunk and short clips or stills by tile row. Keep the VAE resident when VRAM allows. Sol-H3-VAE uses native decoding. (credit: Kanislo)
+- Load VAE (Ray): Output both a worker VAE and a host VAE. Connecting `ray_vae` to Distributed VAE (Ray) overrides `vae_name`. (credit: Kanislo)
 - VAE Decode Audio (Ray): Decode audio on the last worker and release its VAE with worker VRAM cleanup. (credit: Kanislo)
 - Decode progress and cancellation: Add progress, cooperative cancellation, failure detection, and cleanup across distributed decode stages. (credit: Kanislo)
 - Sampler progress and previews: Relay worker progress/previews to ComfyUI and fix black video previews. (credit: Kanislo)
