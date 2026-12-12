@@ -18,6 +18,7 @@ import torch
 import comfy
 import folder_paths
 from comfy.cli_args import args as comfy_args
+from comfy_api.latest import io
 from yunchang.kernels import AttnType
 
 # For naming style with comfyui equivalent nodes use "[Name of Nodes] (Ray)"
@@ -79,7 +80,7 @@ def _decode_session(ray_actors):
     try:
         yield
         _free_ray_worker_vram_after_decode(ray_actors)
-    except Exception as error:
+    except (Exception, comfy.model_management.InterruptProcessingException) as error:
         _retire_actors_after_fatal(ray_actors, error)
         _free_ray_worker_vram_after_decode(ray_actors, force=True)
         raise
@@ -1854,6 +1855,41 @@ class RayVAEDecodeDistributed:
             return (image,)
 
 
+class RayVAEDecodeAudio(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="RayVAEDecodeAudio",
+            display_name="VAE Decode Audio (Ray)",
+            category="Raylight",
+            description="Decode audio on the last Ray worker using ComfyUI's native audio decoder.",
+            inputs=[
+                io.Custom("RAY_ACTORS").Input("ray_actors"),
+                io.Latent.Input("samples", tooltip="An audio latent or a packed audio-video latent."),
+                io.Combo.Input("vae_name", options=folder_paths.get_filename_list("vae")),
+            ],
+            outputs=[io.Audio.Output()],
+        )
+
+    @classmethod
+    def execute(cls, ray_actors, samples, vae_name):
+        workers = ray_actors["workers"]
+        if not workers:
+            raise ValueError("VAE Decode Audio (Ray) requires at least one Ray worker.")
+        vae_path = folder_paths.get_full_path_or_raise("vae", vae_name)
+        latent = samples["samples"]
+        if latent.is_nested:
+            latent = latent.unbind()[-1]
+        audio_samples = {"samples": latent}
+        if "sample_rate" in samples:
+            audio_samples["sample_rate"] = samples["sample_rate"]
+
+        with _decode_session(ray_actors):
+            result = workers[-1].ray_audio_vae_decode.remote(vae_path, audio_samples)
+            audio, = _gather_with_progress([result], ray_actors, independent=True, progress_reader=lambda: None)
+        return io.NodeOutput(audio)
+
+
 class RaySeedVR2VAEDecodeDistributed:
     @classmethod
     def INPUT_TYPES(s):
@@ -1926,6 +1962,7 @@ NODE_CLASS_MAPPINGS = {
     "DPConditioningList": DPConditioningList,
     "DPLatentList": DPLatentList,
     "RayVAEDecodeDistributed": RayVAEDecodeDistributed,
+    "RayVAEDecodeAudio": RayVAEDecodeAudio,
     "RaySeedVR2VAEDecodeDistributed": RaySeedVR2VAEDecodeDistributed,
 }
 

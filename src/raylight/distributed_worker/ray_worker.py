@@ -576,6 +576,7 @@ class RayWorker:
         worker_cli_args = _apply_worker_comfy_cli_args_from_env()
         self.model = None
         self.vae_model = None
+        self.cached_audio_vae = None
         self.model_type = None
         self.state_dict = None
         self.cached_controlnet = None  # (path, controlnet_object) cache
@@ -737,6 +738,7 @@ class RayWorker:
             del self.vae_model
             self.vae_model = None
             self._cached_vae_path = None
+        self.cached_audio_vae = None
 
         torch.cuda.empty_cache()
         gc.collect()
@@ -1240,6 +1242,21 @@ class RayWorker:
         self.ray_vae_loader(vae_path)
         decode_progress.check_cancel()
 
+    def ray_audio_vae_decode(self, vae_path, samples):
+        # The native helper lives in a node module that imports the server.
+        from comfy_extras.nodes_audio import vae_decode_audio
+
+        decode_progress.check_cancel(force=True)
+        if self.cached_audio_vae is None or self.cached_audio_vae[0] != vae_path:
+            self.cached_audio_vae = None
+            self.cached_audio_vae = (vae_path, load_vae_model(vae_path))
+        decode_progress.check_cancel()
+        with torch.set_grad_enabled(False):
+            audio = vae_decode_audio(self.cached_audio_vae[1], samples)
+        decode_progress.check_cancel(force=True)
+        audio["waveform"] = audio["waveform"].cpu()
+        return audio
+
     @patch_ray_tqdm
     @ray.method(num_returns=2)
     def ray_vae_decode_partial(self, samples, tile_size, overlap=64, temporal_size=64, temporal_overlap=8, job_rank=0, job_world_size=1):
@@ -1527,12 +1544,12 @@ class RayWorker:
                 print(f"[Rank {self.local_rank}] ControlNet cache freed")
 
     def free_cached_vae(self):
-        """Explicitly free the cached VAE (e.g. when switching workflows)."""
-        if self.vae_model is not None:
+        """Free cached video and audio VAEs."""
+        if self.vae_model is not None or self.cached_audio_vae is not None:
             model_management.reset_cast_buffers()
-            del self.vae_model
             self.vae_model = None
             self._cached_vae_path = None
+            self.cached_audio_vae = None
             torch.cuda.empty_cache()
             gc.collect()
             if self.local_rank == 0:
