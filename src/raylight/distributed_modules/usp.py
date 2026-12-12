@@ -706,6 +706,9 @@ if hasattr(model_base, "LTXAV"):
         from ..diffusion_models.lightricks.xdit_context_parallel import usp_dit_forward, usp_cross_attn_forward
 
         model = base_model.diffusion_model
+        # A per-rank graph hit could replay collectives while another rank is capturing.
+        if hasattr(model, "diffusion_graphs"):
+            model.diffusion_graphs = False
         for block in model.transformer_blocks:
             block.attn1.forward = types.MethodType(usp_cross_attn_forward, block.attn1)
             block.attn1.raylight_key_stream = 0

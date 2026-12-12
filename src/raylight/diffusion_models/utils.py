@@ -4,6 +4,11 @@ from xfuser.core.distributed import (
     get_sequence_parallel_world_size,
 )
 
+try:
+    from comfy.model_prefetch import pause_malloc_graph
+except ImportError:  # ComfyUI before the memory compiler
+    from contextlib import nullcontext as pause_malloc_graph
+
 
 def pad_to_size(t: torch.Tensor, size: int, dim: int = 1):
     if size <= 0:

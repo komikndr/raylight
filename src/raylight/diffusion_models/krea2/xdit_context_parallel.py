@@ -3,10 +3,10 @@ import torch.nn.functional as F
 from einops import rearrange
 from xfuser.core.distributed import get_sequence_parallel_rank, get_sequence_parallel_world_size, get_sp_group
 
-import comfy
+import comfy.model_prefetch
 from comfy.ldm.flux.layers import timestep_embedding
 from comfy.ldm.flux.math import apply_rope
-from ..utils import pad_to_world_size
+from ..utils import pad_to_world_size, pause_malloc_graph
 import raylight.distributed_modules.attention as xfuser_attn
 
 
@@ -47,7 +47,6 @@ def usp_dit_forward(self, x, timesteps, context, attention_mask=None, ref_latent
             timestep_zero_index = img_tokens
         transformer_options["reference_image_num_tokens"] = ref_num_tokens
 
-    img_total_tokens = img.shape[1]
     img = self.first(img)
     t = self.tmlp(timestep_embedding(timesteps, self.tdim).unsqueeze(1).to(img.dtype))
     tvec = self.tproj(t)
@@ -93,20 +92,23 @@ def usp_dit_forward(self, x, timesteps, context, attention_mask=None, ref_latent
     transformer_options["total_blocks"] = len(self.blocks)
     transformer_options["block_type"] = "single"
     transformer_options["img_slice"] = [txtlen, combined.shape[1]]
+    prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), x.device, transformer_options)
+    prefetch_options = {"dtype": combined.dtype, "malloc_scope": "block"} if hasattr(comfy.model_prefetch, "malloc_graph_scope") else {}
     for i, block in enumerate(self.blocks):
         transformer_options["block_index"] = i
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, block, **prefetch_options)
         combined = block(combined, tvec, freqs, None, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
+    comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None, **prefetch_options)
 
-    out = self.last(combined, t)[:, txtlen:, :]
-    # ===================== SP GATHER ===================== #
-    out = get_sp_group().all_gather(out.contiguous(), dim=1)
-    out = out[:, :img_total_tokens, :]
-    out = out[:, :img_tokens, :]
-    out = rearrange(out, "b (h w) (c ph pw) -> b c (h ph) (w pw)", h=h_, w=w_, ph=self.patch, pw=self.patch, c=self.channels)
-    out = out[:, :, :h_orig, :w_orig]
-    if temporal:
-        out = out.reshape(b5, t5, self.channels, h_orig, w_orig).movedim(1, 2)
-    return out
+    with pause_malloc_graph():
+        out = self.last(combined, t)[:, txtlen:, :]
+        # ===================== SP GATHER ===================== #
+        out = get_sp_group().all_gather(out.contiguous(), dim=1)[:, :img_tokens, :]
+        out = rearrange(out, "b (h w) (c ph pw) -> b c (h ph) (w pw)", h=h_, w=w_, ph=self.patch, pw=self.patch, c=self.channels)
+        out = out[:, :, :h_orig, :w_orig]
+        if temporal:
+            out = out.reshape(b5, t5, self.channels, h_orig, w_orig).movedim(1, 2)
+        return out
 
 
 def usp_attention_forward(self, x, freqs=None, mask=None, transformer_options={}, **kwargs):

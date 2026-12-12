@@ -7,7 +7,7 @@ from xfuser.core.distributed import (
 import raylight.distributed_modules.attention as xfuser_attn
 import comfy
 from comfy.ldm.lightricks.model import CrossAttention, apply_rotary_emb
-from ..utils import pad_to_world_size
+from ..utils import pad_to_world_size, pause_malloc_graph
 
 attn_type = xfuser_attn.get_attn_type()
 sync_ulysses = xfuser_attn.get_sync_ulysses()
@@ -197,9 +197,8 @@ def usp_dit_forward(
     # ===================== SP GATHER ===================== #
     x = sp_gather_group(x, x_orig, dim=1)
 
-    # Process output
-    x = self._process_output(x, embedded_timestep, keyframe_idxs, **merged_args)
-    return x
+    with pause_malloc_graph():
+        return self._process_output(x, embedded_timestep, keyframe_idxs, **merged_args)
 
 
 def usp_cross_attn_forward(self, x, context=None, mask=None, pe=None, k_pe=None, transformer_options={}, *args, **kwargs):

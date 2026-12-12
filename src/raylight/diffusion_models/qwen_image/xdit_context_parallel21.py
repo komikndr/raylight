@@ -55,7 +55,7 @@ def usp_dit_forward(self, x, timesteps, context, ref_latents=None, image_slots=N
     transformer_options["block_type"] = "single"
     prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.transformer_blocks), x.device, transformer_options)
     for i, block in enumerate(self.transformer_blocks):
-        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, block, dtype)
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, block, dtype, malloc_scope="block")
         transformer_options["block_index"] = i
         if (("single_block", i) in blocks_replace or patches.get("single_block") or patches.get("attn1_patch") or
                 transformer_options.get("optimized_attention_override") is not None or block.attn.comfy_attention.function is not None):
@@ -93,8 +93,9 @@ def usp_dit_forward(self, x, timesteps, context, ref_latents=None, image_slots=N
 
         target = block(target, mod, target_pe, target_attention, 0, transformer_options)
 
-    comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None)
-    target = get_sp_group().all_gather(target.contiguous(), dim=1)[:, :target_len]
-    target = self.norm_out(target, temb[:-1])
-    target = self.proj_out(target)
-    return target.transpose(1, 2).reshape(b, self.out_channels, h, w)
+    comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None, malloc_scope="block")
+    with comfy.model_prefetch.pause_malloc_graph():
+        target = get_sp_group().all_gather(target.contiguous(), dim=1)[:, :target_len]
+        target = self.norm_out(target, temb[:-1])
+        target = self.proj_out(target)
+        return target.transpose(1, 2).reshape(b, self.out_channels, h, w)

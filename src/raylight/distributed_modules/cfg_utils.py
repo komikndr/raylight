@@ -10,6 +10,8 @@ from xfuser.core.distributed import (
     get_classifier_free_guidance_world_size,
 )
 
+from ..diffusion_models.utils import pause_malloc_graph
+
 
 _DEFAULT_SKIP_EXTRA_KWARGS = frozenset(
     {
@@ -155,4 +157,6 @@ def cfg_parallel_forward(
             )
 
     result = executor(*bound.args, **bound.kwargs)
-    return _gather_value(result)
+    # The diffusion wrapper can itself be inside the model's allocation scope.
+    with pause_malloc_graph():
+        return _gather_value(result)
