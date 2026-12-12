@@ -100,6 +100,7 @@ def restore_sitepkg_ck_patches(layouts=("fp8", "nvfp4", "int8", "mxfp8")):
 
 @contextmanager
 def temporary_sitepkg_ck_patches(layouts=("fp8", "nvfp4", "int8", "mxfp8")):
+    layouts = _normalize_layouts(layouts)
     install_sitepkg_ck_patches(layouts=layouts)
     try:
         yield

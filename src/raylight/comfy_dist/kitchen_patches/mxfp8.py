@@ -2,16 +2,16 @@ from dataclasses import replace
 
 import torch
 from comfy_kitchen.float_utils import from_blocked, to_blocked
-from comfy_kitchen.tensor.base import QuantizedTensor, get_layout_class, register_layout_op
+from comfy_kitchen.tensor.base import QuantizedTensor, get_layout_class
 from comfy_kitchen.tensor.mxfp8 import TensorCoreMXFP8Layout
 
-_PATCHED = False
-_ORIGINALS = []
+from .patches import LayoutPatches
+
+_patches = LayoutPatches()
 
 
 def install_mxfp8_patches():
-    global _PATCHED
-    if _PATCHED:
+    if _patches.active:
         return
     layout = get_layout_class("TensorCoreMXFP8Layout")
 
@@ -42,19 +42,7 @@ def install_mxfp8_patches():
             return None
         return QuantizedTensor(data, qt._layout_cls, params), (data, scale)
 
-    def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
-        return self.layout_cls.pre_all_gather(self, mesh, outer_size)
-
-    def fsdp_post_all_gather(self, outputs, metadata, param_dtype, *, out=None):
-        return self.layout_cls.post_all_gather(self, outputs, metadata, param_dtype, out=out)
-
-    for cls, name, method in (
-        (layout, "pre_all_gather", pre_all_gather), (layout, "post_all_gather", post_all_gather),
-        (QuantizedTensor, "fsdp_pre_all_gather", fsdp_pre_all_gather),
-        (QuantizedTensor, "fsdp_post_all_gather", fsdp_post_all_gather),
-    ):
-        _ORIGINALS.append((cls, name, vars(cls).get(name)))
-        setattr(cls, name, method)
+    _patches.install_gather((layout,), pre_all_gather, post_all_gather)
 
     def alias(qt, args, kwargs):
         return QuantizedTensor(args[0]._qdata, args[0]._layout_cls, args[0]._params)
@@ -77,19 +65,11 @@ def install_mxfp8_patches():
             return QuantizedTensor(tensor._qdata, tensor._layout_cls, replace(tensor._params, orig_shape=size))
         return torch.reshape(tensor.dequantize(), size)
 
-    for cls in {layout, TensorCoreMXFP8Layout}:
-        register_layout_op(torch.ops.aten.alias.default, cls)(alias)
-        register_layout_op(torch.ops.aten.as_strided.default, cls)(as_strided)
-        register_layout_op(torch.ops.aten.view.default, cls)(view)
-    _PATCHED = True
+    register = _patches.for_layouts(*{layout, TensorCoreMXFP8Layout})
+    register(torch.ops.aten.alias.default)(alias)
+    register(torch.ops.aten.as_strided.default)(as_strided)
+    register(torch.ops.aten.view.default)(view)
 
 
 def restore_mxfp8_patches():
-    global _PATCHED
-    for cls, name, original in reversed(_ORIGINALS):
-        if original is None:
-            delattr(cls, name)
-        else:
-            setattr(cls, name, original)
-    _ORIGINALS.clear()
-    _PATCHED = False
+    _patches.restore()

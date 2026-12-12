@@ -6,12 +6,9 @@ from typing import Any, cast
 
 import torch
 
-_PATCHED = False
-_MISSING = object()
-_ORIG_LAYOUT_METHODS = {}
-_PATCHED_LAYOUTS = ()
-_ORIG_QT_PRE = _MISSING
-_ORIG_QT_POST = _MISSING
+from .patches import LayoutPatches
+
+_patches = LayoutPatches()
 
 
 def _get_op(path: str) -> Any:
@@ -24,16 +21,13 @@ def _get_op(path: str) -> Any:
 
 
 def install_fp8_patches() -> None:
-    global _PATCHED
-    global _ORIG_LAYOUT_METHODS, _PATCHED_LAYOUTS, _ORIG_QT_PRE, _ORIG_QT_POST
-    if _PATCHED:
+    if _patches.active:
         return
 
     from comfy_kitchen.tensor.base import (
         QuantizedTensor,
         dequantize_args,
         get_layout_class,
-        register_layout_op,
     )
     from comfy_kitchen.tensor.fp8 import TensorCoreFP8Layout as KitchenTensorCoreFP8Layout
     from comfy_kitchen.scaled_mm_v2 import scaled_mm_v2
@@ -61,17 +55,7 @@ def install_fp8_patches() -> None:
     append_layout(fp8_layout_classes, get_layout_class("TensorCoreFP8Layout"))
     append_layout(fp8_layout_classes, comfy_layout_for("float8_e4m3fn", "TensorCoreFP8Layout"))
     append_layout(fp8_layout_classes, comfy_layout_for("float8_e5m2", "TensorCoreFP8Layout"))
-    fp8_layout_classes = tuple(fp8_layout_classes)
-    _PATCHED_LAYOUTS = fp8_layout_classes
-
-    def maybe_register(op):
-        def deco(fn):
-            if op is not None:
-                for layout_cls in fp8_layout_classes:
-                    register_layout_op(op, layout_cls)(fn)
-            return fn
-
-        return deco
+    maybe_register = _patches.for_layouts(*fp8_layout_classes)
 
     def _layout_cls(qtensor: QuantizedTensor):
         return get_layout_class(qtensor._layout_cls)
@@ -245,33 +229,7 @@ def install_fp8_patches() -> None:
         )
         return QuantizedTensor(data, qtensor._layout_cls, params), all_gather_outputs
 
-    for layout_cls in fp8_layout_classes:
-        if layout_cls not in _ORIG_LAYOUT_METHODS:
-            _ORIG_LAYOUT_METHODS[layout_cls] = (
-                getattr(layout_cls, "pre_all_gather", _MISSING),
-                getattr(layout_cls, "post_all_gather", _MISSING),
-            )
-        setattr(layout_cls, "pre_all_gather", pre_all_gather)
-        setattr(layout_cls, "post_all_gather", post_all_gather)
-
-    def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
-        return self.layout_cls.pre_all_gather(self, mesh, outer_size)
-
-    def fsdp_post_all_gather(self, all_gather_outputs, metadata, param_dtype, *, out=None):
-        return self.layout_cls.post_all_gather(
-            self,
-            all_gather_outputs,
-            metadata,
-            param_dtype,
-            out=out,
-        )
-
-    if _ORIG_QT_PRE is _MISSING:
-        _ORIG_QT_PRE = getattr(QuantizedTensor, "fsdp_pre_all_gather", _MISSING)
-    if _ORIG_QT_POST is _MISSING:
-        _ORIG_QT_POST = getattr(QuantizedTensor, "fsdp_post_all_gather", _MISSING)
-    setattr(QuantizedTensor, "fsdp_pre_all_gather", fsdp_pre_all_gather)
-    setattr(QuantizedTensor, "fsdp_post_all_gather", fsdp_post_all_gather)
+    _patches.install_gather(fp8_layout_classes, pre_all_gather, post_all_gather)
 
     op_all_gather_ops = tuple(
         op
@@ -570,43 +528,6 @@ def install_fp8_patches() -> None:
             new_qdata = _op(input_tensor._qdata, *args[1:], **kwargs)
             return wrap_fp8_tensor(input_tensor, new_qdata)
 
-    _PATCHED = True
-
 
 def restore_fp8_patches() -> None:
-    global _PATCHED
-    global _ORIG_LAYOUT_METHODS, _PATCHED_LAYOUTS, _ORIG_QT_PRE, _ORIG_QT_POST
-
-    from comfy_kitchen.tensor.base import QuantizedTensor
-
-    for layout_cls in _PATCHED_LAYOUTS:
-        orig_pre, orig_post = _ORIG_LAYOUT_METHODS.get(layout_cls, (_MISSING, _MISSING))
-        if orig_pre is _MISSING:
-            if hasattr(layout_cls, "pre_all_gather"):
-                delattr(layout_cls, "pre_all_gather")
-        else:
-            setattr(layout_cls, "pre_all_gather", orig_pre)
-
-        if orig_post is _MISSING:
-            if hasattr(layout_cls, "post_all_gather"):
-                delattr(layout_cls, "post_all_gather")
-        else:
-            setattr(layout_cls, "post_all_gather", orig_post)
-
-    if _ORIG_QT_PRE is _MISSING:
-        if hasattr(QuantizedTensor, "fsdp_pre_all_gather"):
-            delattr(QuantizedTensor, "fsdp_pre_all_gather")
-    else:
-        setattr(QuantizedTensor, "fsdp_pre_all_gather", _ORIG_QT_PRE)
-
-    if _ORIG_QT_POST is _MISSING:
-        if hasattr(QuantizedTensor, "fsdp_post_all_gather"):
-            delattr(QuantizedTensor, "fsdp_post_all_gather")
-    else:
-        setattr(QuantizedTensor, "fsdp_post_all_gather", _ORIG_QT_POST)
-
-    _ORIG_LAYOUT_METHODS = {}
-    _PATCHED_LAYOUTS = ()
-    _ORIG_QT_PRE = _MISSING
-    _ORIG_QT_POST = _MISSING
-    _PATCHED = False
+    _patches.restore()

@@ -5,13 +5,9 @@ from typing import Any, cast
 
 import torch
 
-_PATCHED = False
-_MISSING = object()
-_ORIG_LAYOUT_PRE = _MISSING
-_ORIG_LAYOUT_POST = _MISSING
-_PATCHED_LAYOUT = None
-_ORIG_QT_PRE = _MISSING
-_ORIG_QT_POST = _MISSING
+from .patches import LayoutPatches
+
+_patches = LayoutPatches()
 
 
 def _get_op(path: str) -> Any:
@@ -24,14 +20,12 @@ def _get_op(path: str) -> Any:
 
 
 def install_nvfp4_patches() -> None:
-    global _PATCHED
-    global _ORIG_LAYOUT_PRE, _ORIG_LAYOUT_POST, _PATCHED_LAYOUT, _ORIG_QT_PRE, _ORIG_QT_POST
-    if _PATCHED:
+    if _patches.active:
         return
 
     import comfy_kitchen as ck
     from comfy_kitchen.float_utils import from_blocked, to_blocked
-    from comfy_kitchen.tensor.base import QuantizedTensor, register_layout_op
+    from comfy_kitchen.tensor.base import QuantizedTensor
     from comfy_kitchen.tensor.nvfp4 import TensorCoreNVFP4Layout as KitchenTensorCoreNVFP4Layout
 
     try:
@@ -39,15 +33,7 @@ def install_nvfp4_patches() -> None:
         TensorCoreNVFP4Layout = comfy_get_layout_class("TensorCoreNVFP4Layout") or KitchenTensorCoreNVFP4Layout
     except Exception:  # pragma: no cover
         TensorCoreNVFP4Layout = KitchenTensorCoreNVFP4Layout
-    _PATCHED_LAYOUT = TensorCoreNVFP4Layout
-
-    def maybe_register(op):
-        def deco(fn):
-            if op is not None:
-                register_layout_op(op, TensorCoreNVFP4Layout)(fn)
-            return fn
-
-        return deco
+    maybe_register = _patches.for_layouts(TensorCoreNVFP4Layout)
 
     def _extract_collective_result(result):
         if isinstance(result, tuple):
@@ -175,25 +161,7 @@ def install_nvfp4_patches() -> None:
         )
         return QuantizedTensor(data, qtensor._layout_cls, params), (data_buffer, scale_buffer)
 
-    if _ORIG_LAYOUT_PRE is _MISSING:
-        _ORIG_LAYOUT_PRE = getattr(TensorCoreNVFP4Layout, "pre_all_gather", _MISSING)
-    if _ORIG_LAYOUT_POST is _MISSING:
-        _ORIG_LAYOUT_POST = getattr(TensorCoreNVFP4Layout, "post_all_gather", _MISSING)
-    setattr(TensorCoreNVFP4Layout, "pre_all_gather", pre_all_gather)
-    setattr(TensorCoreNVFP4Layout, "post_all_gather", post_all_gather)
-
-    def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
-        return self.layout_cls.pre_all_gather(self, mesh, outer_size)
-
-    def fsdp_post_all_gather(self, all_gather_outputs, metadata, param_dtype, *, out=None):
-        return self.layout_cls.post_all_gather(self, all_gather_outputs, metadata, param_dtype, out=out)
-
-    if _ORIG_QT_PRE is _MISSING:
-        _ORIG_QT_PRE = getattr(QuantizedTensor, "fsdp_pre_all_gather", _MISSING)
-    if _ORIG_QT_POST is _MISSING:
-        _ORIG_QT_POST = getattr(QuantizedTensor, "fsdp_post_all_gather", _MISSING)
-    setattr(QuantizedTensor, "fsdp_pre_all_gather", fsdp_pre_all_gather)
-    setattr(QuantizedTensor, "fsdp_post_all_gather", fsdp_post_all_gather)
+    _patches.install_gather((TensorCoreNVFP4Layout,), pre_all_gather, post_all_gather)
 
     op_all_gather_ops = tuple(
         op
@@ -568,45 +536,6 @@ def install_nvfp4_patches() -> None:
         block_scale = _reblock_block_scale(block_scale_rows, input_tensor._params.block_scale.dtype)
         return _wrap_nvfp4_tensor(input_tensor, qdata, block_scale=block_scale, orig_shape=size)
 
-    _PATCHED = True
-
 
 def restore_nvfp4_patches() -> None:
-    global _PATCHED
-    global _ORIG_LAYOUT_PRE, _ORIG_LAYOUT_POST, _PATCHED_LAYOUT, _ORIG_QT_PRE, _ORIG_QT_POST
-
-    from comfy_kitchen.tensor.base import QuantizedTensor
-    from comfy_kitchen.tensor.nvfp4 import TensorCoreNVFP4Layout as KitchenTensorCoreNVFP4Layout
-
-    TensorCoreNVFP4Layout = _PATCHED_LAYOUT or KitchenTensorCoreNVFP4Layout
-
-    if _ORIG_LAYOUT_PRE is _MISSING:
-        if hasattr(TensorCoreNVFP4Layout, "pre_all_gather"):
-            delattr(TensorCoreNVFP4Layout, "pre_all_gather")
-    else:
-        setattr(TensorCoreNVFP4Layout, "pre_all_gather", _ORIG_LAYOUT_PRE)
-
-    if _ORIG_LAYOUT_POST is _MISSING:
-        if hasattr(TensorCoreNVFP4Layout, "post_all_gather"):
-            delattr(TensorCoreNVFP4Layout, "post_all_gather")
-    else:
-        setattr(TensorCoreNVFP4Layout, "post_all_gather", _ORIG_LAYOUT_POST)
-
-    if _ORIG_QT_PRE is _MISSING:
-        if hasattr(QuantizedTensor, "fsdp_pre_all_gather"):
-            delattr(QuantizedTensor, "fsdp_pre_all_gather")
-    else:
-        setattr(QuantizedTensor, "fsdp_pre_all_gather", _ORIG_QT_PRE)
-
-    if _ORIG_QT_POST is _MISSING:
-        if hasattr(QuantizedTensor, "fsdp_post_all_gather"):
-            delattr(QuantizedTensor, "fsdp_post_all_gather")
-    else:
-        setattr(QuantizedTensor, "fsdp_post_all_gather", _ORIG_QT_POST)
-
-    _ORIG_LAYOUT_PRE = _MISSING
-    _ORIG_LAYOUT_POST = _MISSING
-    _PATCHED_LAYOUT = None
-    _ORIG_QT_PRE = _MISSING
-    _ORIG_QT_POST = _MISSING
-    _PATCHED = False
+    _patches.restore()

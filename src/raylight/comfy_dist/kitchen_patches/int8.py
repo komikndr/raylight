@@ -5,13 +5,9 @@ from typing import Any, cast
 
 import torch
 
-_PATCHED = False
-_MISSING = object()
-_ORIG_LAYOUT_PRE = _MISSING
-_ORIG_LAYOUT_POST = _MISSING
-_PATCHED_LAYOUT = None
-_ORIG_QT_PRE = _MISSING
-_ORIG_QT_POST = _MISSING
+from .patches import LayoutPatches
+
+_patches = LayoutPatches()
 
 
 def _get_op(path: str) -> Any:
@@ -24,12 +20,10 @@ def _get_op(path: str) -> Any:
 
 
 def install_int8_patches() -> None:
-    global _PATCHED
-    global _ORIG_LAYOUT_PRE, _ORIG_LAYOUT_POST, _PATCHED_LAYOUT, _ORIG_QT_PRE, _ORIG_QT_POST
-    if _PATCHED:
+    if _patches.active:
         return
 
-    from comfy_kitchen.tensor.base import QuantizedTensor, register_layout_op
+    from comfy_kitchen.tensor.base import QuantizedTensor
     from comfy_kitchen.tensor.int8 import TensorWiseINT8Layout as KitchenTensorWiseINT8Layout
 
     try:
@@ -37,15 +31,7 @@ def install_int8_patches() -> None:
         TensorWiseINT8Layout = comfy_get_layout_class("TensorWiseINT8Layout") or KitchenTensorWiseINT8Layout
     except Exception:  # pragma: no cover
         TensorWiseINT8Layout = KitchenTensorWiseINT8Layout
-    _PATCHED_LAYOUT = TensorWiseINT8Layout
-
-    def maybe_register(op):
-        def deco(fn):
-            if op is not None:
-                register_layout_op(op, TensorWiseINT8Layout)(fn)
-            return fn
-
-        return deco
+    maybe_register = _patches.for_layouts(TensorWiseINT8Layout)
 
     def _is_row_scale(scale: Any, qdata: torch.Tensor) -> bool:
         return isinstance(scale, torch.Tensor) and scale.dim() > 0 and qdata.dim() > 0 and int(scale.shape[0]) == int(qdata.shape[0])
@@ -137,25 +123,7 @@ def install_int8_patches() -> None:
             return None
         return QuantizedTensor(gathered_qdata, qtensor._layout_cls, params), all_gather_outputs
 
-    if _ORIG_LAYOUT_PRE is _MISSING:
-        _ORIG_LAYOUT_PRE = getattr(TensorWiseINT8Layout, "pre_all_gather", _MISSING)
-    if _ORIG_LAYOUT_POST is _MISSING:
-        _ORIG_LAYOUT_POST = getattr(TensorWiseINT8Layout, "post_all_gather", _MISSING)
-    setattr(TensorWiseINT8Layout, "pre_all_gather", pre_all_gather)
-    setattr(TensorWiseINT8Layout, "post_all_gather", post_all_gather)
-
-    def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
-        return self.layout_cls.pre_all_gather(self, mesh, outer_size)
-
-    def fsdp_post_all_gather(self, all_gather_outputs, metadata, param_dtype, *, out=None):
-        return self.layout_cls.post_all_gather(self, all_gather_outputs, metadata, param_dtype, out=out)
-
-    if _ORIG_QT_PRE is _MISSING:
-        _ORIG_QT_PRE = getattr(QuantizedTensor, "fsdp_pre_all_gather", _MISSING)
-    if _ORIG_QT_POST is _MISSING:
-        _ORIG_QT_POST = getattr(QuantizedTensor, "fsdp_post_all_gather", _MISSING)
-    setattr(QuantizedTensor, "fsdp_pre_all_gather", fsdp_pre_all_gather)
-    setattr(QuantizedTensor, "fsdp_post_all_gather", fsdp_post_all_gather)
+    _patches.install_gather((TensorWiseINT8Layout,), pre_all_gather, post_all_gather)
 
     op_all_gather_ops = tuple(
         op
@@ -346,45 +314,6 @@ def install_int8_patches() -> None:
             scale = scale.new_zeros((int(new_qdata.shape[0]), *tuple(scale.shape[1:])), device=new_qdata.device)
         return _wrap_int8_tensor(input_tensor, new_qdata, scale=scale)
 
-    _PATCHED = True
-
 
 def restore_int8_patches() -> None:
-    global _PATCHED
-    global _ORIG_LAYOUT_PRE, _ORIG_LAYOUT_POST, _PATCHED_LAYOUT, _ORIG_QT_PRE, _ORIG_QT_POST
-
-    from comfy_kitchen.tensor.base import QuantizedTensor
-    from comfy_kitchen.tensor.int8 import TensorWiseINT8Layout as KitchenTensorWiseINT8Layout
-
-    TensorWiseINT8Layout = _PATCHED_LAYOUT or KitchenTensorWiseINT8Layout
-
-    if _ORIG_LAYOUT_PRE is _MISSING:
-        if hasattr(TensorWiseINT8Layout, "pre_all_gather"):
-            delattr(TensorWiseINT8Layout, "pre_all_gather")
-    else:
-        setattr(TensorWiseINT8Layout, "pre_all_gather", _ORIG_LAYOUT_PRE)
-
-    if _ORIG_LAYOUT_POST is _MISSING:
-        if hasattr(TensorWiseINT8Layout, "post_all_gather"):
-            delattr(TensorWiseINT8Layout, "post_all_gather")
-    else:
-        setattr(TensorWiseINT8Layout, "post_all_gather", _ORIG_LAYOUT_POST)
-
-    if _ORIG_QT_PRE is _MISSING:
-        if hasattr(QuantizedTensor, "fsdp_pre_all_gather"):
-            delattr(QuantizedTensor, "fsdp_pre_all_gather")
-    else:
-        setattr(QuantizedTensor, "fsdp_pre_all_gather", _ORIG_QT_PRE)
-
-    if _ORIG_QT_POST is _MISSING:
-        if hasattr(QuantizedTensor, "fsdp_post_all_gather"):
-            delattr(QuantizedTensor, "fsdp_post_all_gather")
-    else:
-        setattr(QuantizedTensor, "fsdp_post_all_gather", _ORIG_QT_POST)
-
-    _ORIG_LAYOUT_PRE = _MISSING
-    _ORIG_LAYOUT_POST = _MISSING
-    _PATCHED_LAYOUT = None
-    _ORIG_QT_PRE = _MISSING
-    _ORIG_QT_POST = _MISSING
-    _PATCHED = False
+    _patches.restore()
