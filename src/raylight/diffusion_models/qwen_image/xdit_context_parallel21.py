@@ -66,7 +66,8 @@ def usp_dit_forward(self, x, timesteps, context, ref_latents=None, image_slots=N
                 def block_wrap(args):
                     return {"img": block(args["img"], mod, args["pe"], attn_fn, prefix_len, args["transformer_options"])}
                 hidden_states = blocks_replace[("single_block", i)](
-                    {"img": hidden_states, "vec": temb, "pe": pe, "transformer_options": transformer_options},
+                    {"img": hidden_states, "vec": temb, "pe": pe, "mod": mod, "attn_fn": attn_fn,
+                     "prefix_len": prefix_len, "transformer_options": transformer_options},
                     {"original_block": block_wrap})["img"]
             else:
                 hidden_states = block(hidden_states, mod, pe, attn_fn, prefix_len, transformer_options)
