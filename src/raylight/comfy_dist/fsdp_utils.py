@@ -499,6 +499,7 @@ def _shard_block_scale(scale, start, end, padded_rows, scale_cols, device):
 
 CALIBRATED_LAYOUTS = {"awq_w4a16": "TensorCoreAWQW4A16Layout", "svdquant_w4a4": "TensorCoreSVDQuantW4A4Layout"}
 PACKED_ROW_LAYOUTS = ("TensorCoreConvRotW4A4Layout", "AsymW4A8Int8Layout", *CALIBRATED_LAYOUTS.values())
+_GROUPED_INT8_FORMATS = {"w3a8_int8": 3, "asym_w4a8_int8": 4, "w5a8_int8": 5, "w6a8_int8": 6}
 _GROUPED_QUANT_KEYS = ("weight_s_rel", "weight_s_channel", "weight_codebook", "weight_correction")
 _CALIBRATED_KEYS = ("weight_zeros", "weight_proj_down", "weight_proj_up", "weight_smooth_factor")
 
@@ -728,7 +729,7 @@ def _shard_kitchen_weight(weight, meta_param, device):
         fields = {}
         if layout == "AsymW4A8Int8Layout":
             if params.mma_packed:
-                raise ValueError("FSDP row sharding requires canonical W4A8/W6A8 checkpoint weights, not resident MMA packing")
+                raise ValueError("FSDP row sharding requires canonical grouped INT8 checkpoint weights, not resident MMA packing")
             fields["s_channel"] = copy_rows(params.s_channel, chunk)
             if params.codebook is not None:
                 fields["codebook"] = params.codebook.to(device=device)
@@ -827,9 +828,9 @@ def _build_quantized_tensor(
         params_kwargs.update(scale=scale.reshape(rows), quant_group_size=64,
                              convrot_groupsize=int(conf.get("convrot_groupsize", params_conf.get("convrot_groupsize", 256))),
                              linear_dtype=conf.get("linear_dtype", params_conf.get("linear_dtype", "int4")))
-    elif quant_format in ("asym_w4a8_int8", "w6a8_int8"):
+    elif quant_format in _GROUPED_INT8_FORMATS:
         rows, cols = params_kwargs["orig_shape"]
-        bits = 4 if quant_format == "asym_w4a8_int8" else 6
+        bits = _GROUPED_INT8_FORMATS[quant_format]
         if qdata.ndim != 2 or qdata.shape[0] != rows or qdata.shape[1] * 8 != cols * bits:
             raise ValueError(f"Invalid packed {bits}-bit weight shape {tuple(qdata.shape)} for {param_name} ({rows}, {cols})")
         scale = full_sd.get(f"{prefix}weight_s_rel")
@@ -838,8 +839,10 @@ def _build_quantized_tensor(
             raise ValueError(f"Missing group or channel scale for {param_name} ({quant_format})")
         codebook = full_sd.get(f"{prefix}weight_codebook")
         correction = full_sd.get(f"{prefix}weight_correction")
-        if bits == 6 and (codebook is not None or correction is not None):
-            raise ValueError(f"Uniform W6A8 cannot use a codebook or correction for {param_name}")
+        if bits in (5, 6) and (codebook is not None or correction is not None):
+            raise ValueError(f"Uniform W{bits}A8 cannot use a codebook or correction for {param_name}")
+        if codebook is not None and codebook.numel() != 1 << bits:
+            raise ValueError(f"Expected {1 << bits} codebook entries for {param_name} ({quant_format})")
         params_kwargs.update(scale=scale.view(torch.float8_e4m3fn) if scale.dtype == torch.uint8 else scale,
                              s_channel=s_channel, codebook=codebook, correction=correction,
                              group_size=int(conf.get("group_size", params_conf.get("group_size", 16))),
