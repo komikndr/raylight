@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any
 
 import torch
 from torch.distributed.fsdp import fully_shard
@@ -281,6 +281,7 @@ def fully_shard_bottom_up(
     fsdp_kwargs: dict[str, Any],
     native_ignore_scale: bool,
     ignored_modules: set[torch.nn.Module] | None = None,
+    padded_params: set[torch.nn.Parameter] | None = None,
 ) -> int:
     excluded_params: set[torch.nn.Parameter] = set()
     ignored_module_ids: set[int] = set()
@@ -302,7 +303,10 @@ def fully_shard_bottom_up(
 
         ignored_params |= collect_input_scale_ignored_params(module)
         ignored_params |= collect_scalar_ignored_params(module)
-        ignored_params |= collect_odd_dim0_ignored_params(module)
+        odd = collect_odd_dim0_ignored_params(module)
+        if padded_params:
+            odd.difference_update(padded_params)
+        ignored_params |= odd
 
         subtree_params = set(module.parameters())
         ignored_params |= (excluded_params & subtree_params)
@@ -423,42 +427,13 @@ def _quant_payload_debug_info(param_name: str, full_sd: dict[str, Any]) -> str:
     return f"payload={debug_bits}, prefix_keys={prefix_keys}"
 
 
-def _shard_tensor(
-    full_tensor: torch.Tensor,
-    sharded_meta_param: Any,
-    device: torch.device,
-    *,
-    pad_to_local_meta: bool = True,
-) -> torch.Tensor:
-    if not hasattr(sharded_meta_param, "device_mesh"):
-        return full_tensor.to(device=device)
-
-    mesh = sharded_meta_param.device_mesh
-    if mesh.ndim > 1:
-        raise NotImplementedError(f"only support 1D FSDP but got {mesh.ndim}")
-
-    shard_mesh_dim = 0
-    shard_world_size = mesh.size(shard_mesh_dim)
-    shard_rank = cast(torch.distributed.ProcessGroup, mesh.get_group(shard_mesh_dim)).rank()
-
-    chunk = torch.tensor_split(full_tensor, shard_world_size, dim=0)[shard_rank].to(device=device)
-
-    local_meta = getattr(sharded_meta_param, "_local_tensor", None)
-    if not pad_to_local_meta or not isinstance(local_meta, torch.Tensor):
-        return chunk
-
-    local_shape = tuple(local_meta.shape)
-    if tuple(chunk.shape) == local_shape:
-        return chunk
-    if len(local_shape) != chunk.ndim:
-        return chunk
-    if any(local_dim < chunk_dim for local_dim, chunk_dim in zip(local_shape, chunk.shape)):
-        return chunk
-
-    sharded_param = full_tensor.new_zeros(local_shape, device=device)
-    if chunk.numel() > 0:
-        sharded_param[tuple(slice(0, dim) for dim in chunk.shape)].copy_(chunk)
-    return sharded_param
+def _shard_rows(rows, mesh):
+    # FSDP uses torch.chunk boundaries, e.g. 10 rows on 3 ranks split 4/4/2.
+    if mesh.ndim != 1:
+        raise NotImplementedError(f"FSDP requires a 1D mesh, got {mesh.ndim} dimensions")
+    chunk = (rows + mesh.size() - 1) // mesh.size()
+    start = min(mesh.get_local_rank() * chunk, rows)
+    return start, min(start + chunk, rows), chunk
 
 
 def _is_quant_param(param_name: str, full_sd: dict[str, Any], sharded_meta_param: Any) -> bool:
@@ -498,7 +473,7 @@ def _shard_block_scale(scale, start, end, padded_rows, scale_cols, device):
 
 
 CALIBRATED_LAYOUTS = {"awq_w4a16": "TensorCoreAWQW4A16Layout", "svdquant_w4a4": "TensorCoreSVDQuantW4A4Layout"}
-PACKED_ROW_LAYOUTS = ("TensorCoreConvRotW4A4Layout", "AsymW4A8Int8Layout", *CALIBRATED_LAYOUTS.values())
+PACKED_ROW_LAYOUTS = ("TensorCoreConvRotW4A4Layout", "AsymW4A8Int8Layout", "RaylightGGUFLayout", *CALIBRATED_LAYOUTS.values())
 _GROUPED_INT8_FORMATS = {"w3a8_int8": 3, "asym_w4a8_int8": 4, "w5a8_int8": 5, "w6a8_int8": 6}
 _GROUPED_QUANT_KEYS = ("weight_s_rel", "weight_s_channel", "weight_codebook", "weight_correction")
 _CALIBRATED_KEYS = ("weight_zeros", "weight_proj_down", "weight_proj_up", "weight_smooth_factor")
@@ -589,6 +564,8 @@ class _PackedRowWeight(QuantizedTensor):
 
     def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
         params = self._params
+        if self._layout_cls == "RaylightGGUFLayout":
+            return (self._qdata.contiguous(),), (tuple(outer_size), None)
         if self._layout_cls in CALIBRATED_LAYOUTS.values():
             scale = params.scale.t() if params.scale.ndim == 2 else params.scale
             inputs = [self._qdata.contiguous(), scale.contiguous()]
@@ -648,7 +625,8 @@ class _PackedRowWeight(QuantizedTensor):
             fields.update(s_channel=outputs[2][:rows], codebook=codebook.to(qdata.device) if codebook is not None else None)
             if self._params.correction is not None:
                 fields["correction"] = outputs[3][:rows].t()
-        params = replace(self._params, scale=outputs[1][:rows], orig_shape=shape, orig_dtype=param_dtype, **fields)
+        scale = None if self._layout_cls == "RaylightGGUFLayout" else outputs[1][:rows]
+        params = replace(self._params, scale=scale, orig_shape=shape, orig_dtype=param_dtype, **fields)
         if out is not None:
             out._qdata = qdata
             out._params = params
@@ -672,15 +650,11 @@ def _shard_kitchen_weight(weight, meta_param, device):
         if params.scale is None:
             return QuantizedTensor(weight._qdata.to(device=device), layout, params)
         return weight.to(device=device)
-    if mesh.ndim != 1:
-        raise NotImplementedError(f"{layout} requires a 1D FSDP mesh, got {mesh.ndim} dimensions")
     if getattr(params, "transposed", False):
         raise NotImplementedError(f"Cannot row-shard a transposed {layout} weight")
 
     rows = weight.shape[0]
-    chunk = (rows + mesh.size() - 1) // mesh.size()
-    start = min(mesh.get_local_rank() * chunk, rows)
-    end = min(start + chunk, rows)
+    start, end, chunk = _shard_rows(rows, mesh)
     local_shape = (chunk, *weight.shape[1:])
 
     def copy_rows(tensor, padded_rows, first=start, stop=end):
@@ -735,7 +709,8 @@ def _shard_kitchen_weight(weight, meta_param, device):
                 fields["codebook"] = params.codebook.to(device=device)
             if params.correction is not None:
                 fields["correction"] = copy_rows(params.correction.t(), chunk).t()
-        params = replace(params, orig_shape=local_shape, scale=copy_rows(params.scale, chunk), **fields)
+        scale = None if layout == "RaylightGGUFLayout" else copy_rows(params.scale, chunk)
+        params = replace(params, orig_shape=local_shape, scale=scale, **fields)
         return _PackedRowWeight(copy_rows(weight._qdata, chunk), layout, params)
     if nvfp4 or mxfp8:
         padded_rows, padded_cols = weight.layout_cls.get_padded_shape(local_shape)
@@ -767,12 +742,11 @@ def _build_quantized_tensor(
     sharded_meta_param: Any,
     device: torch.device,
 ):
-    if not param_name.endswith("weight"):
-        return None
-
     full_q = full_sd.get(param_name)
     if isinstance(full_q, QuantizedTensor):
         return _shard_kitchen_weight(full_q, sharded_meta_param, device)
+    if not param_name.endswith("weight"):
+        return None
 
     prefix = param_name[: -len("weight")]
     conf = _decode_comfy_quant(full_sd.get(f"{prefix}comfy_quant"))
@@ -847,39 +821,6 @@ def _build_quantized_tensor(
                              s_channel=s_channel, codebook=codebook, correction=correction,
                              group_size=int(conf.get("group_size", params_conf.get("group_size", 16))),
                              convrot_groupsize=int(conf.get("convrot_groupsize", params_conf.get("convrot_groupsize", 256))))
-    elif quant_format == "gguf":
-        qdata = _shard_tensor(qdata, sharded_meta_param, device, pad_to_local_meta=False)
-        params_kwargs["orig_shape"] = tuple(qdata.shape)
-        n_blocks_per_superblock = conf.get("n_blocks_per_superblock", 8)
-        super_block_scale_scale = full_sd.get(f"{prefix}super_block_scale_scale")
-        super_block_min_scale = full_sd.get(f"{prefix}super_block_min_scale")
-        quantized_block_scale = full_sd.get(f"{prefix}quantized_block_scale")
-        quantized_block_min = full_sd.get(f"{prefix}quantized_block_min")
-        if (
-            super_block_scale_scale is None
-            or super_block_min_scale is None
-            or quantized_block_scale is None
-            or quantized_block_min is None
-        ):
-            raise ValueError(f"Missing GGUF scales for {param_name}")
-        super_block_scale_scale = super_block_scale_scale.to(device=device)
-        super_block_min_scale = super_block_min_scale.to(device=device)
-        quantized_block_scale = quantized_block_scale.to(device=device)
-        quantized_block_min = quantized_block_min.to(device=device)
-        super_block_scale_scale = _shard_tensor(super_block_scale_scale, sharded_meta_param, device, pad_to_local_meta=False)
-        super_block_min_scale = _shard_tensor(super_block_min_scale, sharded_meta_param, device, pad_to_local_meta=False)
-        quantized_block_scale = _shard_tensor(quantized_block_scale, sharded_meta_param, device, pad_to_local_meta=False)
-        quantized_block_min = _shard_tensor(quantized_block_min, sharded_meta_param, device, pad_to_local_meta=False)
-        params_kwargs["n_blocks_per_superblock"] = n_blocks_per_superblock
-        params_kwargs["super_block_scale_scale"] = super_block_scale_scale
-        params_kwargs["super_block_min_scale"] = super_block_min_scale
-        params_kwargs["quantized_block_scale"] = quantized_block_scale
-        params_kwargs["quantized_block_min"] = quantized_block_min
-        if f"{prefix}scale" in full_sd:
-            scale = full_sd.get(f"{prefix}scale")
-            if scale is not None:
-                params_kwargs["scale"] = scale.to(device=device)
-        return QuantizedTensor(qdata, layout_name, layout_cls.Params(**params_kwargs))
     else:
         raise ValueError(f"Unsupported quantization format: {quant_format}")
 
@@ -888,6 +829,9 @@ def _build_quantized_tensor(
 
 
 def _release_quant_keys(full_sd: dict[str, Any], param_name: str, keep: set[str] | None = None) -> None:
+    if not param_name.endswith("weight"):
+        full_sd[param_name] = None
+        return
     #A payload key can also be a parameter in its own right - a quantized
     #embedding carries weight_scale that way - and it has not necessarily been
     #loaded yet when the weight it belongs to frees the group. Releasing it
@@ -900,10 +844,6 @@ def _release_quant_keys(full_sd: dict[str, Any], param_name: str, keep: set[str]
         *(f"{prefix}{name}" for name in (*_GROUPED_QUANT_KEYS, *_CALIBRATED_KEYS)),
         f"{prefix}scale_weight",
         f"{prefix}comfy_quant",
-        f"{prefix}super_block_scale_scale",
-        f"{prefix}super_block_min_scale",
-        f"{prefix}quantized_block_scale",
-        f"{prefix}quantized_block_min",
     ):
         if key in full_sd and (keep is None or key not in keep):
             full_sd[key] = None
@@ -920,6 +860,7 @@ def load_from_full_model_state_dict(
     cpu_offload=False,
     release_sd=True,
 ):
+    shard_device = torch.device("cpu") if cpu_offload else device
     meta_sharded_sd = model.state_dict()
     # Unsharded Kitchen modules export packed bytes and synthetic scale keys.
     # Target the actual parameter so its logical dimensions and dtype survive.
@@ -959,7 +900,7 @@ def load_from_full_model_state_dict(
             continue
 
         if not is_buffer and _is_quant_param(param_name, full_sd, sharded_meta_param):
-            quant_tensor = _build_quantized_tensor(param_name, full_sd, sharded_meta_param, device)
+            quant_tensor = _build_quantized_tensor(param_name, full_sd, sharded_meta_param, shard_device)
             if quant_tensor is None:
                 raise ValueError(
                     f"Expected quantized tensor for {param_name}, but could not build it ({_quant_payload_debug_info(param_name, full_sd)})"
@@ -972,8 +913,6 @@ def load_from_full_model_state_dict(
                 )
             else:
                 sharded_tensor = quant_tensor
-            if cpu_offload:
-                sharded_tensor = sharded_tensor.cpu()
             #Parameter defaults requires_grad to True, which undoes the freeze
             #the wrapper applied and, for a quantized tensor that reports an
             #integer dtype, raises outright. The meta parameter already carries
@@ -991,18 +930,13 @@ def load_from_full_model_state_dict(
             continue
         if not hasattr(sharded_meta_param, "device_mesh"):
             full_tensor = _maybe_collapse_replicated_leading_dim(full_tensor, sharded_meta_param.shape)
-            full_tensor = full_tensor.to(sharded_meta_param.dtype).to(device)
-            sharded_tensor = full_tensor
+            sharded_tensor = full_tensor.to(dtype=sharded_meta_param.dtype, device=shard_device)
         else:
-            full_tensor = full_tensor.to(sharded_meta_param.dtype)
-            local_dense = _shard_tensor(full_tensor, sharded_meta_param, device)
-            sharded_tensor = DTensor.from_local(
-                local_dense,
-                device_mesh=sharded_meta_param.device_mesh,
-                placements=sharded_meta_param.placements,
+            start, end, _ = _shard_rows(full_tensor.shape[0], sharded_meta_param.device_mesh)
+            local_dense = full_tensor.detach()[start:end].to(
+                dtype=sharded_meta_param.dtype, device=shard_device, copy=end - start != full_tensor.shape[0],
             )
-        if cpu_offload:
-            sharded_tensor = sharded_tensor.cpu()
+            sharded_tensor = DTensor(local_dense, sharded_meta_param._spec, requires_grad=sharded_meta_param.requires_grad)
         sharded_sd[param_name] = sharded_tensor if is_buffer else torch.nn.Parameter(
             sharded_tensor, requires_grad=sharded_meta_param.requires_grad)
         if release_sd:

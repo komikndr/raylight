@@ -1135,30 +1135,24 @@ class RayWorker:
         if use_mmap is None:
             use_mmap = self.config.use_mmap
         model_options = {"loader": "gguf", "dequant_dtype": dequant_dtype, "patch_dtype": patch_dtype, "use_mmap": use_mmap}
+        self.set_quantized(self.config.fsdp_enabled)
+        if self.config.fsdp_enabled:
+            return self.load_unet(unet_path, model_options)
+
         active_key = self._active_model_key(unet_path, model_options)
         if self.check_model_loaded(unet_path, model_options):
             return
         self._reset_active_model()
         self._invalidate_non_fsdp_cache()
         self._free_cached_aux_models()
-        if self.config.fsdp_enabled:
-            # GGUF FSDP stays disabled for now.
-            raise RuntimeError("FSDP on GGUF is not supported")
-        else:
-            from raylight.comfy_dist.sd import gguf_load_diffusion_model
+        from raylight.comfy_dist.sd import gguf_load_diffusion_model
 
-            if self.model is not None:
-                try:
-                    self.model.free_fsdp_vram()
-                except Exception as e:
-                    print(f"[Rank {self.local_rank}] free_fsdp_vram failed (bnb): {e}")
-
-            self.model = gguf_load_diffusion_model(
-                unet_path,
-                model_options={"use_mmap": use_mmap},
-                dequant_dtype=dequant_dtype,
-                patch_dtype=patch_dtype,
-            )
+        self.model = gguf_load_diffusion_model(
+            unet_path,
+            model_options={"use_mmap": use_mmap},
+            dequant_dtype=dequant_dtype,
+            patch_dtype=patch_dtype,
+        )
 
         if self.lora_list is not None:
             self.load_lora()

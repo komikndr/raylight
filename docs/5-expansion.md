@@ -120,21 +120,10 @@ expansion/comfyui_gguf/
 
 ### Configuration
 
-```python
-# parallel_dict
-parallel_dict = {
-    "is_fsdp": False,        # GGUF FSDP not supported
-    "use_mmap": True,        # Enable mmap loading
-}
-```
+The GGUF loader follows the FSDP and mmap settings in **Ray Actor Init**.
+With FSDP enabled, it automatically uses [packed GGUF sharding](2-fsdp.md#gguf-fsdp-experimental).
 
-### Limitations
-
-- **FSDP not supported**: GGUF models cannot be used with FSDP
-- **No quantized LoRA**: LoRA support limited
-- **Single GPU**: Currently optimized for single-node, single-GPU
-
-### GGUF Model Loading Flow
+### GGUF Model Loading Flow Without FSDP
 
 ```mermaid
 flowchart TD
@@ -352,12 +341,7 @@ def load_unet(self, unet_path, model_options):
 
 ### 2. Document Limitations
 
-```python
-# Clear documentation of limitations
-if self.parallel_dict["is_fsdp"] is True:
-    # GGUF FSDP stays disabled for now.
-    raise RuntimeError("FSDP on GGUF is not supported")
-```
+For example, document which GGUF formats require CPU decoding and which depend on the installed `gguf` version.
 
 ### 3. Provide Error Messages
 

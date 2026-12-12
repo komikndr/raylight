@@ -7,7 +7,7 @@ from contextlib import nullcontext
 
 import torch
 import torch.distributed as dist
-from torch.distributed.fsdp import FSDPModule
+from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule
 from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
 from torch.distributed.utils import _alloc_storage, _free_storage
 from torch.distributed.tensor import DTensor
@@ -27,18 +27,19 @@ except Exception:
 
 
 class LowVramPatch:
-    def __init__(self, key, patches, convert_func=None, set_func=None):
+    def __init__(self, key, patches, convert_func=None, set_func=None, patch_dtype=None):
         self.key = key
         self.patches = patches
         self.convert_func = convert_func
         self.set_func = set_func
+        self.patch_dtype = patch_dtype
 
     def __call__(self, weight):
         return comfy_dist.lora.calculate_weight(
             self.patches[self.key],
             weight,
             self.key,
-            intermediate_dtype=weight.dtype,
+            intermediate_dtype=weight.dtype if self.patch_dtype in (None, "target") else self.patch_dtype,
         )
 
 
@@ -206,7 +207,7 @@ def _unwrap_base_model(model):
     return getattr(model, "model", model)
 
 
-def _prepare_quant_meta_params(model: torch.nn.Module, target_dtype: torch.dtype) -> int:
+def _prepare_quant_meta_params(model: torch.nn.Module, target_dtype: torch.dtype, padded_params=None) -> int:
     replaced = 0
     for name, param in list(model.named_parameters()):
         dtype = target_dtype
@@ -222,6 +223,8 @@ def _prepare_quant_meta_params(model: torch.nn.Module, target_dtype: torch.dtype
             requires_grad=param.requires_grad,
         )
         parent_module.register_parameter(leaf_name, meta_param)
+        if padded_params is not None and isinstance(param, _CKQuantizedTensor) and param._layout_cls == "RaylightGGUFLayout":
+            padded_params.add(meta_param)
         replaced += 1
     return replaced
 
@@ -324,15 +327,18 @@ def patch_fsdp(self):
 
     diffusion_model = self.model.diffusion_model
     _expand_shape_changing_patches(self)
-    fsdp_kwargs = {"reshard_after_forward": True}
+    fsdp_kwargs = {"reshard_after_forward": True, "mesh": self.device_mesh}
+    if self.gguf_patch_dtype is not None and self.is_cpu_offload:
+        fsdp_kwargs["offload_policy"] = CPUOffloadPolicy(pin_memory=False)
     has_qt_runtime = freeze_and_detect_qt(diffusion_model)
     has_quant_sd = _state_dict_has_quant_payload(self.fsdp_state_dict)
-    use_quant_loader = has_qt_runtime or has_quant_sd
+    use_quant_loader = has_qt_runtime or has_quant_sd or self.gguf_patch_dtype is not None
 
+    padded_params = set()
     if use_quant_loader:
         base_model = _unwrap_base_model(self.model)
         placeholder_dtype = getattr(base_model, "manual_cast_dtype", None) or torch.bfloat16
-        replaced = _prepare_quant_meta_params(diffusion_model, placeholder_dtype)
+        replaced = _prepare_quant_meta_params(diffusion_model, placeholder_dtype, padded_params)
         if replaced > 0:
             print(f"[Rank {self.rank}] Prepared {replaced} quantized meta parameters for FSDP wrapping")
 
@@ -346,6 +352,7 @@ def patch_fsdp(self):
         fsdp_kwargs=fsdp_kwargs,
         native_ignore_scale=not use_quant_loader,
         ignored_modules=excluded_modules,
+        padded_params=padded_params,
     )
 
     target_device = (
@@ -418,6 +425,7 @@ class FSDPModelPatcher(comfy.model_patcher.ModelPatcher):
         self.fsdp_state_dict = fsdp_state_dict
         self.device_mesh = device_mesh
         self.is_cpu_offload = is_cpu_offload
+        self.gguf_patch_dtype = None
         self._has_quantized_dtensor_shards: bool | None = None
         self.patch_fsdp = patch_fsdp.__get__(self, FSDPModelPatcher)
 
@@ -581,6 +589,7 @@ class FSDPModelPatcher(comfy.model_patcher.ModelPatcher):
         n.fsdp_state_dict = self.fsdp_state_dict
         n.device_mesh = self.device_mesh
         n.is_cpu_offload = self.is_cpu_offload
+        n.gguf_patch_dtype = self.gguf_patch_dtype
         n._has_quantized_dtensor_shards = self._has_quantized_dtensor_shards
 
         return n
@@ -632,18 +641,18 @@ class FSDPModelPatcher(comfy.model_patcher.ModelPatcher):
                     m.bias_function = []
 
                 if weight_key in self.patches:
-                    if force_patch_weights or comfy_dist.lora.calculate_shape(self.patches[weight_key], m.weight, weight_key) != m.weight.shape:
+                    if (force_patch_weights and self.gguf_patch_dtype is None) or comfy_dist.lora.calculate_shape(self.patches[weight_key], m.weight, weight_key) != m.weight.shape:
                         self.patch_weight_to_device(weight_key)
                     else:
                         _, set_func, convert_func = get_key_weight(self.model, weight_key)
-                        m.weight_function = [LowVramPatch(weight_key, self.patches, convert_func, set_func)]
+                        m.weight_function = [LowVramPatch(weight_key, self.patches, convert_func, set_func, self.gguf_patch_dtype)]
                         patch_counter += 1
                 if bias_key in self.patches:
-                    if force_patch_weights or comfy_dist.lora.calculate_shape(self.patches[bias_key], m.bias, bias_key) != m.bias.shape:
+                    if (force_patch_weights and self.gguf_patch_dtype is None) or comfy_dist.lora.calculate_shape(self.patches[bias_key], m.bias, bias_key) != m.bias.shape:
                         self.patch_weight_to_device(bias_key)
                     else:
                         _, set_func, convert_func = get_key_weight(self.model, bias_key)
-                        m.bias_function = [LowVramPatch(bias_key, self.patches, convert_func, set_func)]
+                        m.bias_function = [LowVramPatch(bias_key, self.patches, convert_func, set_func, self.gguf_patch_dtype)]
                         patch_counter += 1
 
                 cast_weight = True

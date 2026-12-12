@@ -500,6 +500,9 @@ def load_lora_for_models(model, lora, strength_model):
 
 
 def load_lora_for_models_quantized(model, lora, strength_model, dynamic_sidecar=False, fallback_to_patches=False):
+    if model.gguf_patch_dtype is not None:
+        # Apply GGUF patches to each gathered, dequantized weight.
+        return load_lora_for_models(model, lora, strength_model)
     raw_lora_key_count = len(lora)
     key_map = {}
     if model is not None:
@@ -848,7 +851,12 @@ def load_lora_for_models_quantized(model, lora, strength_model, dynamic_sidecar=
 
 def fsdp_load_diffusion_model(unet_path, rank, device_mesh, is_cpu_offload, model_options={}):
     use_mmap = model_options.get("use_mmap", True)
-    if use_mmap and unet_path.lower().endswith(".safetensors"):
+    if model_options.get("loader") == "gguf":
+        from raylight.expansion.comfyui_gguf.loader import gguf_sd_loader_with_metadata
+
+        sd, metadata = gguf_sd_loader_with_metadata(unet_path, use_mmap=use_mmap)
+        model_options = {**model_options, "custom_operations": comfy.ops.manual_cast}
+    elif use_mmap and unet_path.lower().endswith(".safetensors"):
         sd, metadata = load_safetensors_mmap_with_metadata(unet_path)
     else:
         sd, metadata = comfy.utils.load_torch_file(unet_path, return_metadata=True)
@@ -944,46 +952,6 @@ def gguf_load_diffusion_model(unet_path, model_options={}, dequant_dtype=None, p
     model._mmap_param_backup = None
     model.mmap_released = not use_mmap
     return model
-
-
-# Disabled for now: GGUF FSDP support is blocked at the loader level.
-# Keep this helper around for when the path is re-enabled.
-def fsdp_gguf_load_diffusion_model(unet_path, rank, device_mesh, is_cpu_offload, model_options={}, dequant_dtype=None, patch_dtype=None):
-    from raylight.expansion.comfyui_gguf.ops import GGMLOps
-    from raylight.expansion.comfyui_gguf.loader import gguf_sd_loader
-
-    ops = GGMLOps()
-
-    if dequant_dtype in ("default", None):
-        ops.Linear.dequant_dtype = None
-    elif dequant_dtype in ["target"]:
-        ops.Linear.dequant_dtype = dequant_dtype
-    else:
-        ops.Linear.dequant_dtype = getattr(torch, dequant_dtype)
-
-    if patch_dtype in ("default", None):
-        ops.Linear.patch_dtype = None
-    elif patch_dtype in ["target"]:
-        ops.Linear.patch_dtype = patch_dtype
-    else:
-        ops.Linear.patch_dtype = getattr(torch, patch_dtype)
-
-    load_options = dict(model_options)
-    load_options["custom_operations"] = ops
-
-    sd = gguf_sd_loader(unet_path, use_mmap=model_options.get("use_mmap", True))
-    model, state_dict = fsdp_load_diffusion_model_stat_dict(
-        sd,
-        rank,
-        device_mesh,
-        is_cpu_offload,
-        model_options=load_options,
-        metadata=None,
-    )
-    if model is None:
-        logging.error("ERROR UNSUPPORTED DIFFUSION MODEL %s", unet_path)
-        raise RuntimeError(f"ERROR: Could not detect model type of: {unet_path}")
-    return model, state_dict
 
 
 def decode_tiled_(self, samples, tile_x=64, tile_y=64, overlap=16):
@@ -1139,6 +1107,12 @@ def fsdp_load_diffusion_model_stat_dict(sd, rank, device_mesh, is_cpu_offload, m
     quant_extras = {}
 
     def prepare_kitchen_weights(module, state_dict, *args):
+        if model_options.get("loader") == "gguf":
+            from .gguf_fsdp import gguf_dtype, prepare_gguf_weights
+
+            model_patcher.gguf_patch_dtype = gguf_dtype(model_options.get("patch_dtype"), torch.float32)
+            prepare_gguf_weights(state_dict, manual_cast_dtype or unet_dtype, model_options.get("dequant_dtype"))
+            return
         # Native loading consumes the scales but drops the optional W4A8
         # correction. Capture it after model-specific checkpoint key conversion.
         for key in [k for k in state_dict if k.endswith("weight_correction")]:
@@ -1169,7 +1143,7 @@ def fsdp_load_diffusion_model_stat_dict(sd, rank, device_mesh, is_cpu_offload, m
 
     with model.diffusion_model.register_load_state_dict_pre_hook(prepare_kitchen_weights):
         model.load_model_weights(new_sd, "", assign=True)
-    if not model_management.is_device_cpu(offload_device):
+    if model_patcher.gguf_patch_dtype is None and not model_management.is_device_cpu(offload_device):
         model.to(offload_device)
     left_over = sd.keys()
     if len(left_over) > 0:

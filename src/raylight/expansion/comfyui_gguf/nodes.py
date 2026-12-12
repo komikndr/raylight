@@ -205,6 +205,7 @@ class RayGGUFLoader:
         lora=None,
     ):
         ray_actors, gpu_actors, parallel_dict = ensure_fresh_actors(ray_actors_init)
+        fsdp = parallel_dict["is_fsdp"]
 
         unet_path = folder_paths.get_full_path_or_raise("unet", unet_name)
         model_options = {
@@ -218,30 +219,33 @@ class RayGGUFLoader:
 
         for actor in gpu_actors:
             loaded_futures.append(actor.set_lora_list.remote(lora))
-            loaded_futures.append(actor.set_quantized.remote(False))
         ray.get(loaded_futures)
         loaded_futures = []
 
-        if parallel_dict["is_fsdp"] is True:
-            # GGUF FSDP stays disabled for now.
-            raise RuntimeError("FSDP on GGUF is not supported")
         if all(ray.get([actor.check_model_loaded.remote(unet_path, model_options) for actor in gpu_actors])):
             return (ray_actors,)
+        if fsdp:
+            logging.warning("Warning FSDP on GGUF is using Numpy pathway and Not CK, unstable")
         for actor in gpu_actors:
-            loaded_futures.append(
-                actor.load_gguf_unet.remote(
-                    unet_path,
-                    dequant_dtype=dequant_dtype,
-                    patch_dtype=patch_dtype,
-                    use_mmap=parallel_dict.get("use_mmap", True),
-                )
+            future = actor.load_gguf_unet.remote(
+                unet_path,
+                dequant_dtype=dequant_dtype,
+                patch_dtype=patch_dtype,
+                use_mmap=model_options["use_mmap"],
             )
+            if fsdp and not ray_actors["config"].loading.parallel_quant_load:
+                ray.get(future)
+            else:
+                loaded_futures.append(future)
         ray.get(loaded_futures)
 
         for actor in gpu_actors:
             patched_futures.append(actor.patch_model_options.remote())
             if parallel_dict["is_xdit"]:
-                patched_futures.append(actor.patch_usp.remote())
+                if parallel_dict["ulysses_degree"] > 1 or parallel_dict["ring_degree"] > 1:
+                    patched_futures.append(actor.patch_usp.remote())
+                if parallel_dict["cfg_degree"] > 1:
+                    patched_futures.append(actor.patch_cfg.remote())
 
         ray.get(patched_futures)
 

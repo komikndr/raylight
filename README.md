@@ -66,7 +66,7 @@ Raylight. Using Ray Worker to manage multi GPU sampler setup. With XDiT-XFuser a
 - Qwen Image fix for square dim
 - Hunyuan Video support for FSDP and USP
 - Chroma/Radiance support for FSDP and USP
-- GGUF added thanks to [City96](https://github.com/city96/ComfyUI-GGUF), only in USP mode, not in FSDP
+- GGUF support thanks to [City96](https://github.com/city96/ComfyUI-GGUF). The GGUF loader automatically uses experimental FSDP when enabled in Ray Actor Init.
 - Reworked the entire FSDP loader. Model loading should now be more stable and faster,
   as Raylight no longer kills active workers to reset the model state.
   Previously, this was necessary because Comfy could not remove FSDP models from VRAM, which caused memory leaks.
@@ -408,7 +408,7 @@ This is experimental mode where all type of parallel group can work at a sime ti
 | AWQ W4A16 | ❓ |
 | SVDQuant W4A4 | ❓ |
 | Grouped W3A8 / W5A8 | ❌ |
-| GGUF | ❌ |
+| GGUF | ❓ |
 
 **Notes:**
 Status applies to diffusion checkpoint weights, not attention or compute dtype. ✅ = supported, ❓ = implemented but not GPU-validated, ❌ = unsupported.

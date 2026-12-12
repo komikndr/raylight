@@ -185,22 +185,11 @@ def set_meta_model(self, model):
         raise ValueError("Model being set is not meta, can cause OOM in large model")
 ```
 
-## Limitations
+## GGUF FSDP (experimental)
 
-### GGUF FSDP
-
-GGUF models are **not supported** with FSDP. However I already implemented the code inside the kitchen patch folder:
-
-```python
-# ray_worker.py:427-429
-if self.parallel_dict["is_fsdp"] is True:
-    # GGUF FSDP stays disabled for now.
-    raise RuntimeError("FSDP on GGUF is not supported")
-```
-
-**Reason**: GGUF loader doesn't support FSDP sharding at the loader level.
-
-```
+**Load Diffusion GGUF Model (Ray)** automatically uses FSDP when enabled in **Ray Actor Init**.
+Workers shard and gather packed GGUF rows, then decode weights as each layer runs.
+Formats without a Raylight device decoder use the installed `gguf` package on CPU.
 
 ## Quantized Models
 
