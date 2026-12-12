@@ -22,7 +22,7 @@ Raylight. Using Ray Worker to manage multi GPU sampler setup. With XDiT-XFuser a
 - FSDP memory fixes: Improve CPU offloading, quantized shard cleanup, checkpoint lifetimes, and native cleanup integration. (credit: Kanislo)
 - Quantized loading: Default to sequential loading for lower peak RAM; add opt-in parallel loading. (credit: Kanislo)
 - Experimental MXFP8: Add FSDP gathering and reconstruction support for MXFP8 weights and scales.
-- Experimental FSDP: Load and gather ConvRot W4A4 (`convrot_w4a4`), grouped W4A8 (`asym_w4a8_int8`), and uniform W6A8 (`w6a8_int8`) checkpoint weights in packed form.
+- Experimental FSDP: Load and gather packed ConvRot W4A4 (`convrot_w4a4`), W3A8 (`w3a8_int8`), W4A8 (`asym_w4a8_int8`), W5A8 (`w5a8_int8`), and W6A8 (`w6a8_int8`) checkpoint weights.
 - Experimental FSDP: Load Kitchen-format `awq_w4a16` and `svdquant_w4a4` linears with fp16/bf16 compute. SVDQuant accepts row-major and tile-packed weights. Requires a Comfy Kitchen build with the corresponding layout.
 - Attention improvements: Add Kitchen INT8 attention (ring_degree=1), nested patch-scope fixes, and ring-attention LSE correction. (credit: Kanislo)
 - NUMA placement: Add optional GPU-local CPU affinity and preferred host-memory placement, disabled by default. (credit: Kanislo)
@@ -407,7 +407,7 @@ This is experimental mode where all type of parallel group can work at a sime ti
 | ConvRot W4A4 | ❓ |
 | AWQ W4A16 | ❓ |
 | SVDQuant W4A4 | ❓ |
-| Grouped W3A8 / W5A8 | ❌ |
+| Grouped W3A8 / W5A8 | ❓ |
 | GGUF | ❓ |
 
 **Notes:**
