@@ -1289,6 +1289,11 @@ class RayWorker:
         if "dtype" in options:
             from comfy_extras.nodes_model_advanced import VAEComputeDtype
             vae_model = VAEComputeDtype.execute(vae_model, options["dtype"])[0]
+        if "seamless_tiling" in options:
+            from comfy_extras.nodes_seamless import SeamlessTilingVAE
+            tile_y, tile_x = options["seamless_tiling"]
+            vae_model = SeamlessTilingVAE.execute(vae_model, tile_x, tile_y)[0]
+        if vae_model is not base:
             vae_model._raylight_comfy_has_chunked_io = base._raylight_comfy_has_chunked_io
         self._base_vae = base
         self.vae_model = vae_model

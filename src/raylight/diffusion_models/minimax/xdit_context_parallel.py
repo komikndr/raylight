@@ -33,7 +33,7 @@ def _checkpoint_attention(q, k, v, length, preferred_attention, transformer_opti
         return AttentionTensorContainer(t[:, :length].transpose(1, 2))
 
     processor = transformer_options.get(xfuser_attn.INNER_ATTENTION_KEY)
-    if isinstance(processor, SolAttention):
+    if isinstance(processor, SolAttention) and not transformer_options.get("torus"):
         def dense(q, k, v, heads, **kwargs):
             return optimized_attention(q, k, v, heads, preferred_attention=preferred_attention, **kwargs)
 
@@ -143,7 +143,7 @@ def usp_attn_forward(self, x, rope_freqs=None, transformer_options={}, **kwargs)
     k = k.transpose(0, 1).unsqueeze(0)
     v = v.transpose(0, 1).unsqueeze(0)
     length = transformer_options["minimax_h3_layout"].seq_len
-    if self.comfy_attention.function is not None:
+    if self.comfy_attention.function is not None or transformer_options.get("torus"):
         out = _checkpoint_attention(q, k, v, length, self.comfy_attention, transformer_options)
     else:
         out = xfuser_optimized_attention(
@@ -349,7 +349,22 @@ def usp_dit_forward(self, x, timestep, context, transformer_options={}, minimax_
     t_emb = self._time_embedding(unique_t, device, dtype)
 
     # rotation table computed once per forward, consumed by the kitchen split-half rope
-    rope_freqs = rope_rotation_table(self.rope_freqs(layout.position_ids, device), dtype)
+    angles = self.rope_freqs(layout.position_ids, device)
+    rope_freqs = rope_rotation_table(angles, dtype)
+    tiling = transformer_options.get("seamless_tiling")
+    if tiling:
+        from comfy.ldm.modules.torus import torus_layout
+        _, latent_t, lat_h, lat_w, _ = layout.signature
+        va, vb, _ = layout.segments[-1]
+        n = (vb - va) // latent_t
+        frame = layout.position_ids[va:va + n, 1:]
+        grids = [(va, latent_t)] + [(a, (b - a) // n) for a, b, k in layout.segments[:-1]
+                                    if k in ("cond", "ref_img") and (b - a) % n == 0 and torch.equal(layout.position_ids[a:b, 1:], frame.repeat((b - a) // n, 1))]
+        texts = [(a, b) for a, b, k in layout.segments if k in ("text", "audio", "cond_audio", "ref_audio")]
+        frame_pe = rope_rotation_table(angles[va:va + n], torch.float32)[0, :, 0]
+        grid = (latent_t, lat_h // self.patch_size[1], lat_w // self.patch_size[2])
+        transformer_options = dict(transformer_options, torus=[torus_layout(layout.seq_len, grids, texts, grid, tiling, frame_pe, split_half=True)])
+    del angles
     # ===================== SP SPLIT ====================== #
     rope_freqs, _ = pad_to_world_size(rope_freqs, dim=1)
     # Control blocks are dense and consume the gathered stream, not the local shard.

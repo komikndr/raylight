@@ -6,9 +6,13 @@ from comfy.ldm.qwen_image21.model import _split_rows, block_causal_attention
 from xfuser.core.distributed import get_sequence_parallel_rank, get_sequence_parallel_world_size, get_sp_group
 
 from ..utils import pad_to_world_size
+from raylight.distributed_modules.checkpoint_attention import ulysses_checkpoint_attention
 
 
 def _target_attention(q, k, v, heads, prefix_kv, target_len, transformer_options, preferred_attention=None):
+    if transformer_options.get("torus"):
+        return ulysses_checkpoint_attention(q.take().flatten(2), k.take().flatten(2), v.take().flatten(2), heads,
+                                            target_len, preferred_attention, transformer_options, prefix_kv=prefix_kv)
     group = get_sp_group()
     k = group.all_gather(k.take().contiguous(), dim=1)[:, :target_len]
     v = group.all_gather(v.take().contiguous(), dim=1)[:, :target_len]
@@ -41,6 +45,14 @@ def usp_dit_forward(self, x, timesteps, context, ref_latents=None, image_slots=N
     mod = (_split_rows(scale1), _split_rows(gate1.tanh()), _split_rows(scale2), _split_rows(gate2.tanh()), torch.zeros_like(scale1[:1, None]))
 
     target_len = hidden_states.shape[1] - prefix_len
+    tiling = transformer_options.get("seamless_tiling")
+    if tiling:
+        from comfy.ldm.modules.torus import torus_layout
+        image_starts = [start for start, _, mask in segments if mask is None]
+        grids = [(prefix_len, 1)] + [(start, 1) for start, ref in zip(image_starts, ref_latents) if ref.shape[-2:] == (h, w)]
+        texts = [(start, end) for start, end, mask in segments if mask is not None]
+        layout = torus_layout(hidden_states.shape[1], grids, texts, (1, h, w), tiling, pe[0, -h * w:, 0], q_start=prefix_len)
+        transformer_options = dict(transformer_options, torus=[layout])
     prefix = hidden_states[:, :prefix_len]
     prefix_pe = pe[:, :prefix_len]
     target, _ = pad_to_world_size(hidden_states[:, prefix_len:], dim=1)

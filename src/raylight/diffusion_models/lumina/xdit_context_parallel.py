@@ -62,6 +62,7 @@ def usp_dit_forward(
 
         adaln_input = self.time_text_embed(torch.cat((t, pooled), dim=-1))
 
+    transformer_options = transformer_options.copy()
     patches = transformer_options.get("patches", {})
     ming_conds = {"direct_context": direct_context, "ref_frames": ref_frames} if direct_context is not None or ref_frames else {}
     x_is_tensor = isinstance(x, torch.Tensor)
@@ -80,7 +81,7 @@ def usp_dit_forward(
 
     freqs_cis = freqs_cis.to(img.device)
     # ===================== SP SPLIT ====================== #
-    transformer_options = dict(transformer_options or {}, raylight_key_lengths=(img.shape[1],))
+    transformer_options["raylight_key_lengths"] = (img.shape[1],)
     img, img_orig_size = pad_to_world_size(img, dim=1)
     freqs_cis, _ = pad_to_world_size(freqs_cis, dim=1)
 
@@ -151,12 +152,15 @@ def usp_joint_attention_forward(
 ) -> torch.Tensor:
     preferred = self.comfy_attention
     external_override = "optimized_attention_override" in transformer_options
-    if preferred.method is not None or external_override:
+    torus = transformer_options.get("torus")
+    if torus or preferred.method is not None or external_override:
         (length,) = transformer_options["raylight_key_lengths"]
-        if (preferred.method == "comfy_kitchen_int8" and x_mask is None
-                and not external_override and get_ring_parallel_world_size() == 1):
+        if not external_override and (torus or (preferred.method == "comfy_kitchen_int8" and x_mask is None
+                                                and get_ring_parallel_world_size() == 1)):
             options = dict(transformer_options, optimized_attention_override=partial(
                 _checkpoint_attention, length=length, preferred_attention=preferred))
+            if torus:
+                options["raylight_torus"] = options.pop("torus")
             return JointAttention.forward(self, x, x_mask, freqs_cis, transformer_options=options)
 
         # The native mask and external hooks describe the full sequence.

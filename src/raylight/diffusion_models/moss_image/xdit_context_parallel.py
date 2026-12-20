@@ -22,14 +22,16 @@ xfuser_optimized_attention = xfuser_attn.make_xfuser_attention(xfuser_attn.get_a
 
 def usp_attention(original_attention, q, k, v, heads, transformer_options={}, *, preferred_attention=None, **kwargs):
     lengths = transformer_options["raylight_key_lengths"]
-    if preferred_attention is not None:
+    if preferred_attention is not None or "raylight_torus" in transformer_options:
         return ulysses_checkpoint_attention(q, k, v, heads, lengths[0], preferred_attention, transformer_options, **kwargs)
     return xfuser_optimized_attention(q, k, v, heads, transformer_options=transformer_options, key_lengths=lengths, **kwargs)
 
 
 def usp_moss_forward(self, x, timestep, context, transformer_options={}, ref_latents=[], ref_latents_method=None, ref_kv=None, context_attention_bias=None, **kwargs):
-    # The checkpoint-aware exchange handles a single unmasked Q/K/V stream.
+    tiling = transformer_options.get("seamless_tiling")
+    # Cached reference keys are a separate stream without matching queries.
     if (self.raylight_native_attention or "optimized_attention_override" in transformer_options
+            or (tiling and (ref_kv is not None or (ref_latents and ref_latents_method not in ("index", "index_timestep_zero"))))
             or (self.raylight_checkpoint_attention and (ref_latents or ref_kv is not None or context_attention_bias is not None))):
         return MOSSImage._forward(
             self, x, timestep, context, transformer_options,
@@ -61,6 +63,17 @@ def usp_moss_forward(self, x, timestep, context, transformer_options={}, ref_lat
     # not consume the joint-block attention bias.
     text_mask = context_attention_bias[:, None, None] if context_attention_bias is not None else None
     txt = self.text_embedder(context, pe[:, H * W:H * W + text_len], transformer_options, text_mask)
+    block_kwargs = {}
+    if tiling:
+        from comfy.ldm.modules.torus import torus_layout, torus_refs
+        grids = [(0, 1)]
+        if all(transformer_options.get("rope_options", {}).get(axis, 1.0) == 1.0 for axis in ("scale_y", "scale_x")):
+            grids += torus_refs(H * W + text_len, [r.shape[-2:] for r in refs], (H, W))
+        ref_len = sum(r.shape[-2] * r.shape[-1] for r in refs)
+        transformer_options["raylight_torus"] = [torus_layout(H * W + text_len + ref_len, grids, [(H * W, H * W + text_len)],
+                                                             (1, H, W), tiling, pe[0, :H * W, 0], split_half=True)]
+        if text_mask is not None:
+            block_kwargs["mask"] = torch.nn.functional.pad(text_mask, (H * W, ref_len))
     x = torch.cat([self.video_embedder(x.flatten(2).transpose(1, 2)), txt] + [self.video_embedder(r.flatten(2).transpose(1, 2)) for r in refs], dim=1)
     del txt, refs
 
@@ -102,10 +115,10 @@ def usp_moss_forward(self, x, timestep, context, transformer_options={}, ref_lat
         )
         if ("single_block", i) in blocks_replace:
             def block_wrap(args):
-                return {"img": block(args["img"], args["mod"], args["pe"], args["transformer_options"], ref, None if ref_kv is None else ref_kv[:, i])}
+                return {"img": block(args["img"], args["mod"], args["pe"], args["transformer_options"], ref, None if ref_kv is None else ref_kv[:, i], **block_kwargs)}
             x = blocks_replace[("single_block", i)]({"img": x, "vec": vec, "mod": mod, "pe": pe, "transformer_options": transformer_options}, {"original_block": block_wrap})["img"]
         else:
-            x = block(x, mod, pe, transformer_options, ref, None if ref_kv is None else ref_kv[:, i])
+            x = block(x, mod, pe, transformer_options, ref, None if ref_kv is None else ref_kv[:, i], **block_kwargs)
     comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
     comfy.model_prefetch.malloc_graph_end()
 

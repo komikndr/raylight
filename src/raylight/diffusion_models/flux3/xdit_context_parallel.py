@@ -23,7 +23,7 @@ def _split_sequence(tensor):
 
 def usp_attention(original_attention, q, k, v, heads, transformer_options={}, *, preferred_attention=None, **kwargs):
     length = transformer_options[_SEQUENCE_LENGTH]
-    if preferred_attention is not None:
+    if preferred_attention is not None or "raylight_torus" in transformer_options:
         return ulysses_checkpoint_attention(q, k, v, heads, length, preferred_attention, transformer_options, **kwargs)
     return xfuser_optimized_attention(q, k, v, heads, transformer_options=transformer_options, key_lengths=(length,), **kwargs)
 
@@ -77,6 +77,16 @@ def usp_flux3_forward(self, x, timestep, context=None, ref_latents=None, transfo
     lengths.append(txt_states.shape[1])
 
     pe = self.rope(torch.cat([ids for _, _, ids in parts]))
+    tiling = transformer_options.get("seamless_tiling")
+    if tiling:
+        from comfy.ldm.modules.torus import torus_layout, torus_refs
+        grids = [(0, 1)] + torus_refs(image_length, ref_shapes or (), (H, W))
+        image_rope = pe[0, :image_length, 0]
+        total = sum(lengths)
+        transformer_options["raylight_torus"] = [
+            torus_layout(image_length, [(0, 1)], [], (1, H, W), tiling, image_rope),
+            torus_layout(total, grids, [(total - lengths[-1], total)], (1, H, W), tiling, image_rope),
+        ]
     # ===================== SP SPLIT ====================== #
     image_pe = _split_sequence(pe[:, :image_length])
     pe = _split_sequence(pe)

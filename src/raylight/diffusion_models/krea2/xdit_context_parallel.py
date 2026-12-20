@@ -8,6 +8,7 @@ from comfy.ldm.flux.layers import timestep_embedding
 from comfy.ldm.flux.math import apply_rope
 from ..utils import pad_to_world_size, pause_malloc_graph
 import raylight.distributed_modules.attention as xfuser_attn
+from raylight.distributed_modules.checkpoint_attention import ulysses_checkpoint_attention
 
 
 attn_type = xfuser_attn.get_attn_type()
@@ -26,6 +27,7 @@ def usp_dit_forward(self, x, timesteps, context, attention_mask=None, ref_latent
     context = self._unpack_context(context)
     img, imgpos, h_, w_ = self.process_img(x)
     img_tokens = img.shape[1]
+    grids = [0]
     timestep_zero_index = None
     ref_method = kwargs.get("ref_latents_method", self.default_ref_method)
     if ref_method is not None and ref_latents is not None and len(ref_latents) > 0:
@@ -37,7 +39,9 @@ def usp_dit_forward(self, x, timesteps, context, attention_mask=None, ref_latent
                 rb, rc, rt, rh5, rw5 = ref.shape
                 ref = ref.reshape(rb * rt, rc, rh5, rw5)
             ref = comfy.utils.repeat_to_batch_size(ref, bs)
-            ref_img, ref_imgpos, _, _ = self.process_img(ref, index=index)
+            ref_img, ref_imgpos, ref_h, ref_w = self.process_img(ref, index=index)
+            if (ref_h, ref_w) == (h_, w_):
+                grids.append(img_tokens + sum(ref_num_tokens))
             ref_tokens.append(ref_img)
             ref_pos.append(ref_imgpos)
             ref_num_tokens.append(ref_img.shape[1])
@@ -55,6 +59,12 @@ def usp_dit_forward(self, x, timesteps, context, attention_mask=None, ref_latent
         tvec = torch.cat((tvec, self.tproj(t0)), dim=0)
 
     txtpos = torch.zeros(bs, context.shape[1], 3, device=img.device, dtype=torch.float32)
+    tiling = transformer_options.get("seamless_tiling")
+    if tiling:
+        from comfy.ldm.modules.torus import torus_layout
+        text_len = context.shape[1]
+        layout = torus_layout(text_len + img.shape[1], [(text_len + g, 1) for g in grids], [(0, text_len)],
+                              (1, h_, w_), tiling, self.pe_embedder(imgpos[:1, :img_tokens])[0, 0])
     # ===================== SP SPLIT ====================== #
     transformer_options = dict(transformer_options or {}, raylight_key_lengths=(context.shape[1],))
     context, _ = pad_to_world_size(context, dim=1)
@@ -83,6 +93,8 @@ def usp_dit_forward(self, x, timesteps, context, attention_mask=None, ref_latent
 
     txtlen = context.shape[1]
     transformer_options["raylight_key_lengths"] += (full_img_len,)
+    if tiling:
+        transformer_options["torus"] = [layout]
     combined = torch.cat((context, img), dim=1)
     pos = torch.cat((txtpos, imgpos), dim=1)
     freqs = self.pe_embedder(pos)
@@ -135,7 +147,12 @@ def usp_attention_forward(self, x, freqs=None, mask=None, transformer_options={}
         repeats = self.heads // self.kvheads
         k = k.repeat_interleave(repeats, dim=1)
         v = v.repeat_interleave(repeats, dim=1)
-    out = xfuser_optimized_attention(q, k, v, self.heads, mask=mask, skip_reshape=True, key_lengths=transformer_options.get("raylight_key_lengths"))
+    lengths = transformer_options.get("raylight_key_lengths")
+    if transformer_options.get("torus"):
+        out = ulysses_checkpoint_attention(q, k, v, self.heads, lengths, self.comfy_attention, transformer_options,
+                                           skip_reshape=True, mask=mask)
+    else:
+        out = xfuser_optimized_attention(q, k, v, self.heads, mask=mask, skip_reshape=True, key_lengths=lengths)
 
     if "block_index" in transformer_options and "attn1_output_patch" in transformer_patches:
         for patch in transformer_patches["attn1_output_patch"]:

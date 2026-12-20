@@ -7,6 +7,7 @@ from xfuser.core.distributed import (
 from ..utils import pad_to_world_size
 from comfy.ldm.qwen_image.model import Attention
 import raylight.distributed_modules.attention as xfuser_attn
+from raylight.distributed_modules.checkpoint_attention import ulysses_checkpoint_attention
 attn_type = xfuser_attn.get_attn_type()
 sync_ulysses = xfuser_attn.get_sync_ulysses()
 xfuser_optimized_attention = xfuser_attn.make_xfuser_attention(attn_type, sync_ulysses)
@@ -32,6 +33,7 @@ def usp_dit_forward(
 
     hidden_states, img_ids, orig_shape = self.process_img(x)
     num_embeds = hidden_states.shape[1]
+    grids = [(0, orig_shape[-3])]
 
     timestep_zero_index = None
     ref_num_tokens = None
@@ -64,6 +66,8 @@ def usp_dit_forward(
                 h = max(h, ref.shape[-2] + h_offset)
                 w = max(w, ref.shape[-1] + w_offset)
 
+            if ref.shape[-2:] == x.shape[-2:] and h_offset == 0 and w_offset == 0:
+                grids.append((hidden_states.shape[1], ref.shape[-3]))
             kontext, kontext_ids, _ = self.process_img(ref, index=index, h_offset=h_offset, w_offset=w_offset)
             hidden_states = torch.cat([hidden_states, kontext], dim=1)
             img_ids = torch.cat([img_ids, kontext_ids], dim=1)
@@ -93,7 +97,8 @@ def usp_dit_forward(
         transformer_options["reference_image_num_tokens"] = ref_num_tokens
 
     hidden_states = _parallel_blocks(self, x, hidden_states, img_ids, encoder_hidden_states, txt_ids,
-                                     encoder_hidden_states_mask, temb, timestep_zero_index, control, transformer_options, x.dtype)
+                                     encoder_hidden_states_mask, temb, timestep_zero_index, control, transformer_options, x.dtype,
+                                     grids=grids, orig_shape=orig_shape)
     hidden_states = hidden_states[:, :num_embeds].view(
         orig_shape[0], orig_shape[-3], orig_shape[-2] // 2, orig_shape[-1] // 2, orig_shape[1], 2, 2
     )
@@ -124,7 +129,7 @@ def usp_mage_forward(self, x, timestep, context, attention_mask=None, ref_latent
 
 
 def _parallel_blocks(self, x, hidden_states, img_ids, encoder_hidden_states, txt_ids, encoder_hidden_states_mask,
-                     temb, timestep_zero_index, control, transformer_options, rope_dtype=None):
+                     temb, timestep_zero_index, control, transformer_options, rope_dtype=None, grids=None, orig_shape=None):
     patches = transformer_options.get("patches", {})
     if "post_input" in patches:
         for p in patches["post_input"]:
@@ -136,6 +141,19 @@ def _parallel_blocks(self, x, hidden_states, img_ids, encoder_hidden_states, txt
 
     # ===================== SP SPLIT ====================== #
     transformer_options = dict(transformer_options or {}, raylight_key_lengths=(encoder_hidden_states.shape[1], hidden_states.shape[1]))
+    tiling = transformer_options.get("seamless_tiling")
+    if tiling and grids is not None:
+        from comfy.ldm.modules.torus import torus_layout
+        seq_txt = encoder_hidden_states.shape[1]
+        h, w = orig_shape[-2] // 2, orig_shape[-1] // 2
+        transformer_options["raylight_torus"] = [torus_layout(
+            seq_txt + img_ids.shape[1], [(seq_txt + s, f) for s, f in grids], [(0, seq_txt)],
+            (orig_shape[-3], h, w), tiling, self.pe_embedder(img_ids[:1, :h * w])[0, 0])]
+        if encoder_hidden_states_mask is not None:
+            mask = encoder_hidden_states_mask.to(x.dtype)
+            if not torch.is_floating_point(encoder_hidden_states_mask):
+                mask = (mask - 1) * torch.finfo(x.dtype).max
+            transformer_options["raylight_torus_mask"] = torch.nn.functional.pad(mask, (0, img_ids.shape[1]))[:, None, :]
     hidden_states, hidden_states_orig_size = pad_to_world_size(hidden_states, dim=1)
     encoder_hidden_states, _ = pad_to_world_size(encoder_hidden_states, dim=1)
     img_ids, _ = pad_to_world_size(img_ids, dim=1)
@@ -225,8 +243,12 @@ def _parallel_blocks(self, x, hidden_states, img_ids, encoder_hidden_states, txt
 
 
 def usp_attention(original_attention, q, k, v, heads, mask=None, **kwargs):
+    options = kwargs["transformer_options"]
+    if "raylight_torus" in options:
+        return ulysses_checkpoint_attention(q, k, v, heads, options["raylight_key_lengths"], None,
+                                            mask=options.get("raylight_torus_mask"), **kwargs)
     return xfuser_optimized_attention(q, k, v, heads, mask=mask,
-                                      key_lengths=kwargs["transformer_options"]["raylight_key_lengths"], **kwargs)
+                                      key_lengths=options["raylight_key_lengths"], **kwargs)
 
 
 def usp_attn_forward(self, hidden_states, encoder_hidden_states=None, encoder_hidden_states_mask=None,

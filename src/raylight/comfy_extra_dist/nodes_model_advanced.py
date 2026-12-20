@@ -518,6 +518,48 @@ class RayModelComputeDtype:
         return m
 
 
+def _patch_seamless(model, tile_x, tile_y):
+    from comfy_extras.nodes_seamless import SeamlessTiling
+    return SeamlessTiling.execute(model, tile_x, tile_y)[0]
+
+
+class RaySeamlessTiling(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        actors = io.Custom("RAY_ACTORS")
+        return io.Schema(
+            node_id="RaySeamlessTiling", display_name="Seamless Tiling (Ray)",
+            category="Raylight/extra",
+            description="Wrap image attention across the selected edges. Pair with Seamless Tiling VAE (Ray).",
+            inputs=[actors.Input("ray_actors"), io.Boolean.Input("tile_x", default=True), io.Boolean.Input("tile_y", default=True)],
+            outputs=[actors.Output()],
+        )
+
+    @classmethod
+    def execute(cls, ray_actors, tile_x, tile_y):
+        patch = partial(_patch_seamless, tile_x=tile_x, tile_y=tile_y)
+        return io.NodeOutput({**ray_actors, "sampling_patches": (*ray_actors.get("sampling_patches", ()), patch)})
+
+
+class RaySeamlessTilingVAE(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        vae = io.Custom("RAY_VAE")
+        return io.Schema(
+            node_id="RaySeamlessTilingVAE", display_name="Seamless Tiling VAE (Ray)",
+            category="Raylight/extra",
+            description="Wrap the full VAE input before distributed decoding, then crop the combined result.",
+            inputs=[vae.Input("ray_vae"), io.Boolean.Input("tile_x", default=True), io.Boolean.Input("tile_y", default=True)],
+            outputs=[vae.Output()],
+        )
+
+    @classmethod
+    def execute(cls, ray_vae, tile_x, tile_y):
+        options = {"path": ray_vae} if isinstance(ray_vae, str) else ray_vae.copy()
+        options["seamless_tiling"] = (tile_y, tile_x)
+        return io.NodeOutput(options)
+
+
 class RayBlockSparseAttention(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -548,6 +590,8 @@ class RayBlockSparseAttention(io.ComfyNode):
 
 
 NODE_CLASS_MAPPINGS = {
+    "RaySeamlessTiling": RaySeamlessTiling,
+    "RaySeamlessTilingVAE": RaySeamlessTilingVAE,
     "RayBlockSparseAttention": RayBlockSparseAttention,
     "RayModelSamplingDiscrete": RayModelSamplingDiscrete,
     "RayModelSamplingContinuousEDM": RayModelSamplingContinuousEDM,

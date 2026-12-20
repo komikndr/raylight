@@ -313,6 +313,8 @@ def ray_vae_decode_temporal_partial_impl(worker, samples, job_rank=0, job_world_
     latent = samples["samples"]
     if _is_nested_tensor(latent) or latent.ndim != 5:
         raise ValueError("Distributed temporal decode requires a 5D video latent.")
+    if hasattr(vae, "seamless_pad"):
+        latent = vae.seamless_pad(latent, (-2, -1), 1)
     if splits_by_rows(model, latent.shape[2], job_world_size):
         memory_used = vae.memory_used_decode(latent.shape, vae.vae_dtype)
         with _decode_vram_reserve(vae, memory_used):
@@ -465,6 +467,8 @@ def ray_vae_decode_partial_impl(worker, samples, tile_size, overlap=64, temporal
     if tile_size < overlap * 4:
         overlap = tile_size // 4
 
+    if hasattr(vae, "seamless_pad"):
+        latent = vae.seamless_pad(latent, (-2, -1), 1)
     compression = vae.spacial_compression_decode()
     tile_x = tile_size // compression
     tile_y = tile_size // compression
@@ -1003,6 +1007,8 @@ def ray_vae_decode_finalize_impl(worker, decoded):
     decode_progress.check_cancel(force=True)
     decode_progress.write("finalize", 0, 1)
     images = worker.vae_model.process_output(decoded).movedim(1, -1)
+    if hasattr(worker.vae_model, "seamless_crop"):
+        images = worker.vae_model.seamless_crop(images, (-3, -2), worker.vae_model.spacial_compression_decode())
     if len(images.shape) == 5:
         images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
     images = images.cpu()
