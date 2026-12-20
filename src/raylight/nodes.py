@@ -807,7 +807,11 @@ class RayUNETLoader:
                     {"tooltip": "Ray Actor to submit the model into"},
                 ),
             },
-            "optional": {"lora": ("RAY_LORA", {"default": None})},
+            "optional": {
+                "lora": ("RAY_LORA", {"default": None}),
+                "unet_name_negative": (["none"] + folder_paths.get_filename_list("diffusion_models") + folder_paths.get_filename_list("checkpoints"),
+                                       {"tooltip": "For Dual Model CFG Guider (Ray) only. Requires CFG degree 2 without FSDP. LoRAs apply to the positive model."}),
+            },
         }
 
     RETURN_TYPES = ("RAY_ACTORS",)
@@ -823,7 +827,7 @@ class RayUNETLoader:
         return actor_generation()
 
     @ray_model_loader
-    def load_ray_unet(self, ray_actors_init, unet_name, weight_dtype, lora=None):
+    def load_ray_unet(self, ray_actors_init, unet_name, weight_dtype, lora=None, unet_name_negative="none"):
         ray_actors, gpu_actors, parallel_dict = ensure_fresh_actors(ray_actors_init)
         _free_host_models_if_contended(ray_actors)
 
@@ -846,6 +850,17 @@ class RayUNETLoader:
             unet_path = folder_paths.get_full_path_or_raise("checkpoints", unet_name)
 
         ray_actors = {**ray_actors, "model_request": ("unet", unet_path, model_options, lora)}
+
+        if unet_name_negative != "none":
+            if parallel_dict["cfg_degree"] != 2 or parallel_dict["is_fsdp"]:
+                raise ValueError("Dual Model CFG requires cfg_degree=2 and FSDP disabled.")
+            negative = folder_paths.get_full_path("diffusion_models", unet_name_negative)
+            if negative is None:
+                negative = folder_paths.get_full_path_or_raise("checkpoints", unet_name_negative)
+            paths = (unet_path, negative)
+            quantized = tuple(_quant_metadata_checker(path) for path in paths)
+            ray.get([actor.load_dual_model.remote(paths, quantized, model_options, lora) for actor in gpu_actors])
+            return ({**ray_actors, "model_request": ("dual_model", paths, model_options, lora)},)
 
         loaded_futures = []
         patched_futures = []

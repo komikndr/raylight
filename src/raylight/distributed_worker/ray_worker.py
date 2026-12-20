@@ -15,6 +15,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.fsdp import FSDPModule
 import ray
+from xfuser.core.distributed import get_cfg_group
 
 import comfy.patcher_extension as pe
 from comfy import model_base, model_management, model_prefetch
@@ -271,6 +272,8 @@ def _get_guider_conditionings(guider_spec):
         return [guider_spec["positive"]]
     if guider_type == "cfg":
         return [guider_spec["positive"], guider_spec["negative"]]
+    if guider_type == "dual_model" and get_cfg_group().rank_in_group == 1:
+        return [guider_spec["negative"]]
     if guider_type == "dual_cfg":
         return [guider_spec["positive"], guider_spec["middle"], guider_spec["negative"]]
     if "positive" in guider_spec and "negative" in guider_spec:
@@ -313,6 +316,37 @@ def _build_ray_guider(model, guider_spec):
     if guider_type == "cfg":
         guider = comfy.samplers.CFGGuider(model)
         guider.set_conds(guider_spec["positive"], guider_spec["negative"])
+        guider.set_cfg(guider_spec["cfg"])
+        return guider
+
+    if guider_type == "dual_model":
+        group = get_cfg_group()
+        branch = ("positive", "negative")[group.rank_in_group]
+        base_cfg_one = math.isclose(guider_spec["cfg"], 1.0)
+
+        class RayDualModelGuider(comfy.samplers.CFGGuider):
+            def predict_noise(self, x, timestep, model_options={}, seed=None):
+                # The positive rank owns the sampler trajectory and CFG hooks.
+                x = group.broadcast(x.contiguous() if branch == "positive" else torch.empty_like(x, memory_format=torch.contiguous_format))
+                if branch == "negative":
+                    if not base_cfg_one:
+                        negative = comfy.samplers.calc_cond_batch(self.inner_model, [self.conds[branch]], x, timestep, model_options)[0]
+                        group.broadcast(negative.to(x.dtype).contiguous(), src=1)
+                    return group.broadcast(torch.empty_like(x))
+
+                pred = comfy.samplers.calc_cond_batch(self.inner_model, [self.conds[branch]], x, timestep, model_options)[0]
+                if not base_cfg_one:
+                    negative = group.broadcast(torch.empty_like(x), src=1)
+                    if not math.isclose(self.cfg, 1.0) or model_options.get("disable_cfg1_optimization", False):
+                        pred = comfy.samplers.cfg_function(self.inner_model, pred, negative, self.cfg, x, timestep,
+                                                           model_options=model_options, cond=self.conds[branch], uncond=self.conds["negative"])
+                return group.broadcast(pred.to(x.dtype).contiguous())
+
+        guider = RayDualModelGuider(model)
+        if branch == "positive":
+            guider.set_conds(guider_spec["positive"], guider_spec["negative"])
+        else:
+            guider.inner_set_conds({branch: guider_spec[branch]})
         guider.set_cfg(guider_spec["cfg"])
         return guider
 
@@ -798,7 +832,9 @@ class RayWorker:
         comfy_model_management.soft_empty_cache()
         return True
 
-    def _restore_sampling_vram(self):
+    def _restore_sampling_vram(self, dual_model=False):
+        if bool(self.model.get_attachment("raylight_dual_model")) != dual_model:
+            raise ValueError("Dual Model CFG requires its matching Ray guider and SamplerCustom Advanced.")
         if self.model is not None and hasattr(self.model, "restore_fsdp_vram"):
             self.model.restore_fsdp_vram()
 
@@ -993,6 +1029,21 @@ class RayWorker:
     def patch_model_options(self):
         if self.config.model_options.minimax.enabled and isinstance(self.model.model, model_base.MiniMaxH3):
             self.patch_usp()
+
+    def load_dual_model(self, paths, quantized, model_options, lora):
+        rank = self.xfuser_parallel.cfg_rank
+        self.set_lora_list(lora if rank == 0 else None)
+        self.set_quantized(quantized[rank])
+        # A regular cached model has the batch-splitting CFG wrapper installed.
+        options = {**model_options, "raylight_dual_model": True}
+        if self.check_model_loaded(paths[rank], options):
+            return
+        self.load_unet(paths[rank], options)
+        self.model.set_attachments("raylight_dual_model", True)
+        if self.xfuser_parallel.config.sequence_parallel_degree > 1:
+            self.patch_usp()
+        else:
+            self.patch_model_options()
 
     @minimax_precision_loading
     def load_unet(self, unet_path, model_options):
@@ -1320,7 +1371,7 @@ class RayWorker:
         import comfy.utils as comfy_utils
         import latent_preview
 
-        self._restore_sampling_vram()
+        self._restore_sampling_vram(dual_model=guider_spec.get("type") == "dual_model")
 
         for cond_list in _get_guider_conditionings(guider_spec):
             _restore_controlnet_refs(cond_list, self._load_controlnet_ref)

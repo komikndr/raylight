@@ -1,4 +1,5 @@
 import collections
+from functools import partial
 import time
 import gc
 import logging
@@ -12,6 +13,7 @@ from comfy.k_diffusion import sa_solver
 from comfy.comfy_types import IO, ComfyNodeABC, InputTypeDict
 import comfy.utils
 import comfy.model_management
+from comfy_api.latest import io
 from raylight.distributed_worker.ray_worker import retire_actors
 from raylight import progress
 from .ray_patch_decorator import prepare_ray_model, ray_patch_with_return
@@ -20,6 +22,8 @@ from raylight.distributed_worker.utils import Noise_EmptyNoise, Noise_RandomNois
 
 
 def _make_ray_guider(ray_actors, guider_type, **kwargs):
+    if (ray_actors.get("model_request", ("",))[0] == "dual_model") != (guider_type == "dual_model"):
+        raise ValueError("Use Dual Model CFG Guider (Ray) with unet_name_negative set on Load Diffusion Model (Ray).")
     guider = {"ray_actors": ray_actors, "type": guider_type}
     guider.update(kwargs)
     return guider
@@ -444,6 +448,54 @@ class RayCFGGuider:
 
     def get_guider(self, ray_actors, positive, negative, cfg):
         return (_make_ray_guider(ray_actors, "cfg", positive=positive, negative=negative, cfg=cfg),)
+
+
+def _override_cfg(model, cfg, start_percent, end_percent):
+    from comfy_extras.nodes_custom_sampler import CFGOverride
+    return CFGOverride.execute(model, cfg, start_percent, end_percent)[0]
+
+
+class RayCFGOverride(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        actors = io.Custom("RAY_ACTORS")
+        return io.Schema(
+            node_id="RayCFGOverride", display_name="CFG Override (Ray)",
+            category="Raylight/extra/custom_sampling/guiders",
+            inputs=[
+                actors.Input("ray_actors"),
+                io.Float.Input("cfg", default=1.0, min=0.0, max=100.0, step=0.1),
+                io.Float.Input("start_percent", default=0.0, min=0.0, max=1.0, step=0.001),
+                io.Float.Input("end_percent", default=1.0, min=0.0, max=1.0, step=0.001),
+            ], outputs=[actors.Output()],
+        )
+
+    @classmethod
+    def execute(cls, ray_actors, cfg, start_percent, end_percent):
+        patch = partial(_override_cfg, cfg=cfg, start_percent=start_percent, end_percent=end_percent)
+        return io.NodeOutput({**ray_actors, "sampling_patches": (*ray_actors.get("sampling_patches", ()), patch)})
+
+
+class RayDualModelGuider(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="RayDualModelGuider", display_name="Dual Model CFG Guider (Ray)",
+            category="Raylight/extra/custom_sampling/guiders",
+            description="Run the two checkpoints from Load Diffusion Model (Ray) on separate CFG ranks. Leave negative disconnected for an image-only unconditional model.",
+            inputs=[
+                io.Custom("RAY_ACTORS").Input("ray_actors"),
+                io.Conditioning.Input("positive"),
+                io.Float.Input("cfg", default=4.0, min=0.0, max=100.0, step=0.1),
+                io.Conditioning.Input("negative", optional=True),
+            ], outputs=[io.Custom("RAY_GUIDER").Output()],
+        )
+
+    @classmethod
+    def execute(cls, ray_actors, positive, cfg, negative=None):
+        if negative is None:
+            negative = [[None, {}]]
+        return io.NodeOutput(_make_ray_guider(ray_actors, "dual_model", positive=positive, negative=negative, cfg=cfg))
 
 
 class RayDualCFGGuider:
@@ -967,6 +1019,8 @@ class RayAddNoise:
 NODE_CLASS_MAPPINGS = {
     "RayBasicGuider": RayBasicGuider,
     "RayCFGGuider": RayCFGGuider,
+    "RayDualModelGuider": RayDualModelGuider,
+    "RayCFGOverride": RayCFGOverride,
     "RayDualCFGGuider": RayDualCFGGuider,
     "XFuserSamplerCustomAdvanced": XFuserSamplerCustomAdvanced,
     "XFuserSamplerCustom": XFuserSamplerCustom,
