@@ -76,7 +76,7 @@ def _h3_sla_diffusion_wrapper(executor, *args, **kwargs):
     if "transformer_options" not in kwargs and len(positional) > 3:
         transformer_options = positional[3]
     processor = transformer_options.get(INNER_ATTENTION_KEY)
-    if processor is not None:
+    if isinstance(processor, MiniMaxH3SLA):
         transformer_options = dict(transformer_options)
         payload = kwargs.get("minimax_payload")
         if payload is None and len(positional) > 4:

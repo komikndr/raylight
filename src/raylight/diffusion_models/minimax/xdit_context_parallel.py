@@ -8,6 +8,7 @@ from xfuser.core.distributed import get_sequence_parallel_rank, get_sequence_par
 from yunchang.comm.all_to_all import SeqAllToAll4D
 
 import raylight.distributed_modules.attention as xfuser_attn
+from raylight.distributed_modules.inner_attention.sol import SolAttention
 from ..utils import pad_to_world_size
 
 
@@ -31,8 +32,16 @@ def _checkpoint_attention(q, k, v, length, preferred_attention, transformer_opti
             t = SeqAllToAll4D.apply(group.device_group, t, 2, 1, sync_ulysses)
         return AttentionTensorContainer(t[:, :length].transpose(1, 2))
 
-    out = optimized_attention(gather(q), gather(k), gather(v), local_heads, skip_reshape=True,
-                              preferred_attention=preferred_attention, transformer_options=transformer_options)
+    processor = transformer_options.get(xfuser_attn.INNER_ATTENTION_KEY)
+    if isinstance(processor, SolAttention):
+        def dense(q, k, v, heads, **kwargs):
+            return optimized_attention(q, k, v, heads, preferred_attention=preferred_attention, **kwargs)
+
+        out = processor.override(dense, gather(q).take(), gather(k).take(), gather(v).take(), local_heads,
+                                 skip_reshape=True, transformer_options=transformer_options)
+    else:
+        out = optimized_attention(gather(q), gather(k), gather(v), local_heads, skip_reshape=True,
+                                  preferred_attention=preferred_attention, transformer_options=transformer_options)
     if world == 1:
         return out
     if length != rows * world:

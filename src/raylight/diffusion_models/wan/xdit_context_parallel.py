@@ -968,6 +968,7 @@ def usp_self_attn_forward(self, x, freqs, transformer_options={}, **kwargs):
         k.view(b, s, n * d),
         self.v(x).view(b, s, n * d),
         heads=self.num_heads, key_lengths=transformer_options.get("raylight_key_lengths"),
+        transformer_options=transformer_options,
     )
     x = x.flatten(2)
 
