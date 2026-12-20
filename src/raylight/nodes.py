@@ -1466,6 +1466,30 @@ class RayVAELoader:
         return (vae_path, _LazyHostVAE(vae_name))
 
 
+class RayVAEComputeDtype(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="RayVAEComputeDtype",
+            display_name="VAE Compute Dtype (Ray)",
+            category="Raylight",
+            description="Set the worker VAE precision for this branch. Default keeps the input precision.",
+            inputs=[
+                io.Custom("RAY_VAE").Input("ray_vae"),
+                io.Combo.Input("dtype", options=["default", "fp32", "fp16", "bf16"], default="default"),
+            ],
+            outputs=[io.Custom("RAY_VAE").Output()],
+        )
+
+    @classmethod
+    def execute(cls, ray_vae, dtype):
+        if dtype == "default":
+            return io.NodeOutput(ray_vae)
+        options = {"path": ray_vae} if isinstance(ray_vae, str) else ray_vae.copy()
+        options["dtype"] = dtype
+        return io.NodeOutput(options)
+
+
 class _LazyHostVAE:
     """Load the host copy through ComfyUI when a node or the cache first accesses it."""
 
@@ -1795,6 +1819,7 @@ NODE_CLASS_MAPPINGS = {
     "RayControlNetLoader": RayControlNetLoader,
     "RayControlNetApply": RayControlNetApply,
     "RayVAELoader": RayVAELoader,
+    "RayVAEComputeDtype": RayVAEComputeDtype,
     "RayCleanVRAMUsed": RayCleanVRAMUsed,
     "RayInitializer": RayInitializer,
     "RayInitializerAdvanced": RayInitializerAdvanced,

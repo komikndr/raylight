@@ -611,6 +611,8 @@ class RayWorker:
         worker_cli_args = _apply_worker_comfy_cli_args_from_env()
         self.model = None
         self.vae_model = None
+        self._base_vae = None
+        self._vae_options = None
         self.cached_audio_vae = None
         self.model_type = None
         self.state_dict = None
@@ -772,7 +774,8 @@ class RayWorker:
         if self.vae_model is not None:
             del self.vae_model
             self.vae_model = None
-            self._cached_vae_path = None
+            self._base_vae = None
+            self._vae_options = None
         self.cached_audio_vae = None
 
         torch.cuda.empty_cache()
@@ -1265,23 +1268,31 @@ class RayWorker:
         ray.actor.exit_actor()
 
     def ray_vae_loader(self, vae_path):
-        if self.vae_model is not None and getattr(self, "_cached_vae_path", None) == vae_path:
+        options = {"path": vae_path} if isinstance(vae_path, str) else vae_path
+        if self._vae_options == options:
             return
 
-        # Free old VAE before loading new one
-        if self.vae_model is not None:
+        if self._vae_options and options["path"] != self._vae_options["path"]:
             model_management.reset_cast_buffers()
-            del self.vae_model
             self.vae_model = None
-            self._cached_vae_path = None
+            self._base_vae = None
+            self._vae_options = None
             torch.cuda.empty_cache()
 
-        vae_model = load_vae_model(vae_path)
+        base = self._base_vae
+        if base is None:
+            base = load_vae_model(options["path"])
+            if self.local_rank == 0:
+                print(f"VAE loaded in {self.global_world_size} GPUs")
 
-        if self.local_rank == 0:
-            print(f"VAE loaded in {self.global_world_size} GPUs")
+        vae_model = base
+        if "dtype" in options:
+            from comfy_extras.nodes_model_advanced import VAEComputeDtype
+            vae_model = VAEComputeDtype.execute(vae_model, options["dtype"])[0]
+            vae_model._raylight_comfy_has_chunked_io = base._raylight_comfy_has_chunked_io
+        self._base_vae = base
         self.vae_model = vae_model
-        self._cached_vae_path = vae_path
+        self._vae_options = options
 
     def ray_vae_decode_load(self, vae_path):
         decode_progress.check_cancel(force=True)
@@ -1597,7 +1608,8 @@ class RayWorker:
         if self.vae_model is not None or self.cached_audio_vae is not None:
             model_management.reset_cast_buffers()
             self.vae_model = None
-            self._cached_vae_path = None
+            self._base_vae = None
+            self._vae_options = None
             self.cached_audio_vae = None
             torch.cuda.empty_cache()
             gc.collect()
