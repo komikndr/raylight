@@ -40,6 +40,7 @@ from .comfy_extra_dist.nodes_custom_sampler import (
     _free_host_models_if_contended,
     _gather_with_progress,
     _retire_actors_after_fatal,
+    _sample_dp,
     CANCEL_DRAIN_DEFAULT_SECONDS,
 )
 
@@ -361,63 +362,6 @@ def _quant_metadata_checker(unet_path: str) -> bool:
             return any(key.endswith(".comfy_quant") or key.endswith(".scaled_fp8") or key == "scaled_fp8" for key in f.keys())
     except Exception:
         return False
-
-
-def _effective_parallel_degree(value: int | None) -> int:
-    if value is None:
-        return 1
-    value = int(value)
-    return 1 if value <= 0 else value
-
-
-def _normalize_grouped_inputs(values: list, expected_length: int, label: str):
-    if len(values) == expected_length:
-        return values
-    if len(values) == 1:
-        return values * expected_length
-    if len(values) > expected_length:
-        return values[:expected_length]
-    raise ValueError(f"{label} must provide 1 item or at least {expected_length} items, got {len(values)}")
-
-
-def _collect_grouped_results(results: list, expected_length: int, label: str):
-    grouped_results = {}
-    for result in results:
-        if result is None:
-            continue
-        dp_rank = int(result["dp_rank"])
-        if dp_rank in grouped_results:
-            raise RuntimeError(f"{label} produced multiple outputs for dp_rank {dp_rank}")
-        grouped_results[dp_rank] = result["result"]
-
-    missing = [dp_rank for dp_rank in range(expected_length) if dp_rank not in grouped_results]
-    if missing:
-        raise RuntimeError(f"{label} missing outputs for dp_rank {missing}")
-
-    return [grouped_results[dp_rank] for dp_rank in range(expected_length)]
-
-
-def _validate_unified_parallel_setup(parallel_dict: dict[str, Any], group_infos: list[dict[str, Any]], label: str):
-    ulysses_degree = _effective_parallel_degree(parallel_dict.get("ulysses_degree"))
-    ring_degree = _effective_parallel_degree(parallel_dict.get("ring_degree"))
-    cfg_degree = _effective_parallel_degree(parallel_dict.get("cfg_degree"))
-    dp_degree = max(int(info.get("dp_degree", 1)) for info in group_infos) if group_infos else 1
-    effective_parallel_size = ulysses_degree * ring_degree * cfg_degree * dp_degree
-
-    if effective_parallel_size <= 1:
-        raise ValueError(
-            f"{label} requires an active unified parallel topology with effective degree > 1. "
-            f"Got ulysses={ulysses_degree}, ring={ring_degree}, cfg={cfg_degree}, dp={dp_degree}. "
-            "Use DPKSampler for pure DP or single-worker execution."
-        )
-
-    if not parallel_dict.get("is_xdit"):
-        raise ValueError(
-            f"{label} requires xFuser unified topology to be active. "
-            f"Got ulysses={ulysses_degree}, ring={ring_degree}, cfg={cfg_degree}, dp={dp_degree}, "
-            f"is_xdit={parallel_dict.get('is_xdit')}. "
-            "DP-only execution should use DPKSampler."
-        )
 
 
 class RayInitializer:
@@ -1161,6 +1105,8 @@ class XFuserKSamplerAdvanced:
 
 
 class UnifiedParallelSampler:
+    grouped = True
+
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -1249,190 +1195,26 @@ class UnifiedParallelSampler:
         if add_noise == "disable":
             disable_noise = True
 
-        gpu_actors = ray_actors["workers"]
-        parallel_dict = ray.get(gpu_actors[0].get_parallel_dict.remote())
-        group_infos = ray.get([actor.get_exec_group_info.remote() for actor in gpu_actors])
-        _validate_unified_parallel_setup(parallel_dict, group_infos, "Unified Parallel Sampler")
-        dp_degree = int(group_infos[0]["dp_degree"])
-        noise_list = _normalize_grouped_inputs(noise_list, dp_degree, "noise_list")
-        positive = _normalize_grouped_inputs(positive, dp_degree, "positive")
-        negative = _normalize_grouped_inputs(negative, dp_degree, "negative")
-        latent_image = _normalize_grouped_inputs(latent_image, dp_degree, "latent_image")
-        progress.reset_cancel()
-        futures = [
-            actor.common_ksampler.remote(
-                noise_list[group_info["dp_rank"]],
-                steps,
-                cfg,
-                sampler_name,
-                scheduler,
-                positive[group_info["dp_rank"]],
-                negative[group_info["dp_rank"]],
-                latent_image[group_info["dp_rank"]],
+        def submit(actor, latent, noise, pos, neg):
+            return actor.common_ksampler.remote(
+                noise, steps, cfg, sampler_name, scheduler, pos, neg, latent,
                 denoise=denoise,
                 disable_noise=disable_noise,
                 start_step=start_at_step,
                 last_step=end_at_step,
                 force_full_denoise=force_full_denoise,
-                grouped_output=True,
+                grouped_output=self.grouped,
                 sampling_patches=ray_actors.get("sampling_patches", ()),
             )
-            for actor, group_info in zip(gpu_actors, group_infos)
-        ]
 
-        try:
-            results = _gather_with_progress(futures, ray_actors)
-        except Exception as exc:
-            _clear_ray_worker_vram_after_sampling(ray_actors, force=True)
-            _retire_actors_after_fatal(ray_actors, exc)
-            raise
-        _clear_ray_worker_vram_after_sampling(ray_actors)
-        results = _collect_grouped_results(results, dp_degree, "Unified Parallel Sampler")
+        results = _sample_dp(ray_actors, latent_image, submit, noise_list, positive, negative, grouped=self.grouped)
+        if not self.grouped:
+            results = [result[0] for result in results]
         return (results, ray_actors)
 
 
-class DPKSamplerAdvanced:
-    @classmethod
-    def INPUT_TYPES(s):
-        return {
-            "required": {
-                "add_noise": (["enable", "disable"],),
-                "steps": ("INT", {"default": 20, "min": 1, "max": 10000}),
-                "cfg": (
-                    "FLOAT",
-                    {
-                        "default": 8.0,
-                        "min": 0.0,
-                        "max": 100.0,
-                        "step": 0.1,
-                        "round": 0.01,
-                    },
-                ),
-                "sampler_name": (comfy.samplers.KSampler.SAMPLERS,),
-                "scheduler": (comfy.samplers.KSampler.SCHEDULERS,),
-                "ray_actors": (
-                    "RAY_ACTORS",
-                    {"tooltip": "Ray Actor to submit the model into"},
-                ),
-                "noise_list": ("NOISE", {"tooltip": "List of noise seeds for each GPU in data parallel mode"}),
-                "positive": ("CONDITIONING",),
-                "negative": ("CONDITIONING",),
-                "latent_image": ("LATENT",),
-                "start_at_step": ("INT", {"default": 0, "min": 0, "max": 10000}),
-                "end_at_step": ("INT", {"default": 10000, "min": 0, "max": 10000}),
-                "return_with_leftover_noise": (["disable", "enable"],),
-                "denoise": (
-                    "FLOAT",
-                    {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01},
-                ),
-            }
-        }
-
-    RETURN_TYPES = ("LATENT", "RAY_ACTORS")
-    RETURN_NAMES = ("latent", "ray_actors")
-    OUTPUT_IS_LIST = (True, False)
-    INPUT_IS_LIST = True
-    FUNCTION = "ray_sample"
-
-    CATEGORY = "Raylight"
-
-    def ray_sample(
-        self,
-        ray_actors,
-        add_noise,
-        noise_list,
-        steps,
-        cfg,
-        sampler_name,
-        scheduler,
-        positive,
-        negative,
-        latent_image,
-        start_at_step,
-        end_at_step,
-        return_with_leftover_noise,
-        denoise=1.0,
-    ):
-        ray_actors = ray_actors[0]
-        ray_actors = prepare_ray_model(ray_actors)
-        add_noise = add_noise[0]
-        steps = steps[0]
-        cfg = cfg[0]
-        sampler_name = sampler_name[0]
-        scheduler = scheduler[0]
-        start_at_step = start_at_step[0]
-        end_at_step = end_at_step[0]
-        return_with_leftover_noise = return_with_leftover_noise[0]
-        denoise = denoise[0]
-
-        gpu_actors = ray_actors["workers"]
-        parallel_dict = ray.get(gpu_actors[0].get_parallel_dict.remote())
-        if parallel_dict["is_xdit"] is True:
-            raise ValueError(
-                """
-            Data Parallel KSampler only supports FSDP or standard Data Parallel (DP).
-            Please set both 'ulysses_degree' and 'ring_degree' to 0,
-            or use the XFuser KSampler instead. More info on Raylight mode https://github.com/komikndr/raylight
-            """
-            )
-
-        num_gpus = len(gpu_actors)
-        # Replicate last latent to fill remaining slots, or truncate if too many
-        if len(latent_image) < num_gpus:
-            latent_image = latent_image + [latent_image[-1]] * (num_gpus - len(latent_image))
-        elif len(latent_image) > num_gpus:
-            latent_image = latent_image[:num_gpus]
-        if len(positive) == 1:
-            positive = positive * num_gpus
-        if len(negative) == 1:
-            negative = negative * num_gpus
-        if len(noise_list) > num_gpus:
-            noise_list = noise_list[:num_gpus]
-        else:
-            noise_list = [noise_list[0]] * num_gpus
-
-        # Clean VRAM for preparation to load model
-        gc.collect()
-        comfy.model_management.unload_all_models()
-        comfy.model_management.soft_empty_cache()
-        force_full_denoise = True
-        if return_with_leftover_noise == "enable":
-            force_full_denoise = False
-        disable_noise = False
-        if add_noise == "disable":
-            disable_noise = True
-
-        # Each GPU gets its own noise/conditioning — decoupled from FSDP sharding
-        progress.reset_cancel()
-        futures = [
-            actor.common_ksampler.remote(
-                noise_list[i],
-                steps,
-                cfg,
-                sampler_name,
-                scheduler,
-                positive[i],
-                negative[i],
-                latent_image[i],
-                denoise=denoise,
-                disable_noise=disable_noise,
-                start_step=start_at_step,
-                last_step=end_at_step,
-                force_full_denoise=force_full_denoise,
-                sampling_patches=ray_actors.get("sampling_patches", ()),
-            )
-            for i, actor in enumerate(gpu_actors)
-        ]
-
-        try:
-            results = _gather_with_progress(futures, ray_actors)
-        except Exception as exc:
-            _clear_ray_worker_vram_after_sampling(ray_actors, force=True)
-            _retire_actors_after_fatal(ray_actors, exc)
-            raise
-        _clear_ray_worker_vram_after_sampling(ray_actors)
-        results = [result[0] for result in results]
-        return (results, ray_actors)
+class DPKSamplerAdvanced(UnifiedParallelSampler):
+    grouped = False
 
 
 class RayKill:

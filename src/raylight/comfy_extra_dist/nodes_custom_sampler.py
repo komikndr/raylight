@@ -31,8 +31,7 @@ def _extract_ray_actors_from_guider(guider):
     return guider["ray_actors"]
 
 
-def _normalize_grouped_guiders(guiders: list, expected_length: int):
-    guiders = _normalize_grouped_inputs(guiders, expected_length, "guider")
+def _grouped_guider_actors(guiders):
     ray_actors = None
     for guider in guiders:
         current_ray_actors = _extract_ray_actors_from_guider(guider)
@@ -42,7 +41,7 @@ def _normalize_grouped_guiders(guiders: list, expected_length: int):
         if (current_ray_actors["workers"] != ray_actors["workers"]
                 or current_ray_actors.get("model_request") != ray_actors.get("model_request")):
             raise ValueError("All RAY_GUIDER inputs must use the same ray actor set and loaded model")
-    return guiders, ray_actors
+    return ray_actors
 
 
 def _split_advanced_results(results: list):
@@ -54,14 +53,49 @@ def _split_advanced_results(results: list):
     return outputs, denoised_outputs
 
 
-def _normalize_grouped_inputs(values: list, expected_length: int, label: str):
-    if len(values) == expected_length:
-        return values
-    if len(values) == 1:
-        return values * expected_length
-    if len(values) > expected_length:
-        return values[:expected_length]
-    raise ValueError(f"{label} must provide 1 item or at least {expected_length} items, got {len(values)}")
+def _sample_dp(ray_actors, latent_image, submit, *inputs, grouped=False):
+    workers = ray_actors["workers"]
+    config = ray.get(workers[0].get_parallel_dict.remote())
+    if grouped:
+        groups = ray.get([worker.get_exec_group_info.remote() for worker in workers])
+        _validate_unified_parallel_setup(config, groups, "Unified Parallel Sampler")
+        ranks = [info["dp_rank"] for info in groups]
+        degree = groups[0]["dp_degree"]
+    else:
+        if config["is_xdit"] and any(config[key] > 1 for key in ("ulysses_degree", "ring_degree", "cfg_degree")):
+            raise ValueError("Use the Unified Parallel Sampler with xFuser workers.")
+        degree = len(workers)
+        ranks = range(degree)
+
+    # One latent broadcasts to all DP lanes. A tile list determines the exact
+    # number of outputs; fixed-size DP seed/conditioning lists repeat per lane.
+    count = degree if len(latent_image) == 1 else len(latent_image)
+    if not count or any(not values for values in inputs):
+        raise ValueError("Data parallel sampling needs non-empty input lists.")
+    outputs = []
+    progress.reset_cancel()
+    try:
+        for start in range(0, count, degree):
+            size = min(degree, count - start)
+            futures = []
+            for worker, rank in zip(workers, ranks):
+                # Sharded weights require every FSDP rank to run the final round.
+                if rank >= size and not config["is_fsdp"]:
+                    continue
+                index = start + min(rank, size - 1)
+                args = [values[index] if len(values) == count else values[min(rank, len(values) - 1)]
+                        for values in inputs]
+                futures.append(submit(worker, latent_image[index if len(latent_image) > 1 else 0], *args))
+            results = _gather_with_progress(futures, ray_actors)
+            if grouped:
+                results = _collect_grouped_results(results, degree if config["is_fsdp"] else size, "Unified Parallel Sampler")
+            outputs.extend(results[:size])
+    except (Exception, comfy.model_management.InterruptProcessingException) as exc:
+        _clear_ray_worker_vram_after_sampling(ray_actors, force=True)
+        _retire_actors_after_fatal(ray_actors, exc)
+        raise
+    _clear_ray_worker_vram_after_sampling(ray_actors)
+    return outputs
 
 
 def _collect_grouped_results(results: list, expected_length: int, label: str):
@@ -752,6 +786,8 @@ class XFuserSamplerCustom:
 
 
 class UnifiedParallelSamplerCustomAdvanced:
+    grouped = True
+
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -777,46 +813,23 @@ class UnifiedParallelSamplerCustomAdvanced:
         sampler = sampler[0]
         sigmas = sigmas[0]
 
-        initial_ray_actors = prepare_ray_model(_extract_ray_actors_from_guider(guider[0]))
-        _free_host_models_if_contended(initial_ray_actors)
-        gpu_actors = initial_ray_actors["workers"]
-        parallel_dict = ray.get(gpu_actors[0].get_parallel_dict.remote())
-        group_infos = ray.get([actor.get_exec_group_info.remote() for actor in gpu_actors])
-        _validate_unified_parallel_setup(parallel_dict, group_infos, "Unified Parallel SamplerCustomAdvanced")
-        dp_degree = int(group_infos[0]["dp_degree"])
+        ray_actors = prepare_ray_model(_grouped_guider_actors(guider))
+        _free_host_models_if_contended(ray_actors)
 
-        noise_list = _normalize_grouped_inputs(noise_list, dp_degree, "noise_list")
-        guider, ray_actors = _normalize_grouped_guiders(guider, dp_degree)
-        ray_actors = initial_ray_actors
-        latent_image = _normalize_grouped_inputs(latent_image, dp_degree, "latent_image")
-
-        progress.reset_cancel()
-        futures = [
-            actor.custom_sampler_advanced.remote(
-                add_noise,
-                noise_list[group_info["dp_rank"]],
-                guider[group_info["dp_rank"]],
-                sampler,
-                sigmas,
-                latent_image[group_info["dp_rank"]],
-                grouped_output=True,
-                sampling_patches=_extract_ray_actors_from_guider(guider[group_info["dp_rank"]]).get("sampling_patches", ()),
+        def submit(actor, latent, noise, guide):
+            return actor.custom_sampler_advanced.remote(
+                add_noise, noise, guide, sampler, sigmas, latent, grouped_output=self.grouped,
+                sampling_patches=guide["ray_actors"].get("sampling_patches", ()),
             )
-            for actor, group_info in zip(gpu_actors, group_infos)
-        ]
-        try:
-            results = _gather_with_progress(futures, ray_actors)
-        except Exception as exc:
-            _clear_ray_worker_vram_after_sampling(ray_actors, force=True)
-            _retire_actors_after_fatal(ray_actors, exc)
-            raise
-        _clear_ray_worker_vram_after_sampling(ray_actors)
-        results = _collect_grouped_results(results, dp_degree, "Unified Parallel SamplerCustomAdvanced")
+
+        results = _sample_dp(ray_actors, latent_image, submit, noise_list, guider, grouped=self.grouped)
         outputs, denoised_outputs = _split_advanced_results(results)
         return (outputs, denoised_outputs, ray_actors)
 
 
 class UnifiedParallelSamplerCustom:
+    grouped = True
+
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -871,196 +884,23 @@ class UnifiedParallelSamplerCustom:
         sigmas = sigmas[0]
 
         _free_host_models_if_contended(ray_actors)
-        gpu_actors = ray_actors["workers"]
-        parallel_dict = ray.get(gpu_actors[0].get_parallel_dict.remote())
-        group_infos = ray.get([actor.get_exec_group_info.remote() for actor in gpu_actors])
-        _validate_unified_parallel_setup(parallel_dict, group_infos, "Unified Parallel SamplerCustom")
-        dp_degree = int(group_infos[0]["dp_degree"])
-        noise_list = _normalize_grouped_inputs(noise_list, dp_degree, "noise_list")
-        positive = _normalize_grouped_inputs(positive, dp_degree, "positive")
-        negative = _normalize_grouped_inputs(negative, dp_degree, "negative")
-        latent_image = _normalize_grouped_inputs(latent_image, dp_degree, "latent_image")
 
-        progress.reset_cancel()
-        futures = [
-            actor.custom_sampler.remote(
-                add_noise,
-                noise_list[group_info["dp_rank"]],
-                cfg,
-                positive[group_info["dp_rank"]],
-                negative[group_info["dp_rank"]],
-                sampler,
-                sigmas,
-                latent_image[group_info["dp_rank"]],
-                grouped_output=True,
+        def submit(actor, latent, noise, pos, neg):
+            return actor.custom_sampler.remote(
+                add_noise, noise, cfg, pos, neg, sampler, sigmas, latent, grouped_output=self.grouped,
                 sampling_patches=ray_actors.get("sampling_patches", ()),
             )
-            for actor, group_info in zip(gpu_actors, group_infos)
-        ]
-        try:
-            results = _gather_with_progress(futures, ray_actors)
-        except Exception as exc:
-            _clear_ray_worker_vram_after_sampling(ray_actors, force=True)
-            _retire_actors_after_fatal(ray_actors, exc)
-            raise
-        _clear_ray_worker_vram_after_sampling(ray_actors)
-        out = _collect_grouped_results(results, dp_degree, "Unified Parallel SamplerCustom")
+
+        out = _sample_dp(ray_actors, latent_image, submit, noise_list, positive, negative, grouped=self.grouped)
         return (out, ray_actors)
 
 
-class DPSamplerCustomAdvanced:
-    @classmethod
-    def INPUT_TYPES(s):
-        return {
-            "required": {
-                "add_noise": ("BOOLEAN", {"default": True}),
-                "noise_list": ("NOISE",),
-                "guider": ("RAY_GUIDER",),
-                "sampler": ("SAMPLER",),
-                "sigmas": ("SIGMAS",),
-                "latent_image": ("LATENT",),
-            }
-        }
-
-    RETURN_TYPES = ("LATENT", "LATENT", "RAY_ACTORS")
-    RETURN_NAMES = ("output", "denoised_output", "ray_actors")
-    OUTPUT_IS_LIST = (True, True, False)
-    INPUT_IS_LIST = True
-    FUNCTION = "ray_sample"
-    CATEGORY = "Raylight/extra/custom_sampling/samplers"
-
-    def ray_sample(self, add_noise, noise_list, guider, sampler, sigmas, latent_image):
-        add_noise = add_noise[0]
-        sampler = sampler[0]
-        sigmas = sigmas[0]
-
-        initial_ray_actors = prepare_ray_model(_extract_ray_actors_from_guider(guider[0]))
-        _free_host_models_if_contended(initial_ray_actors)
-        gpu_actors = initial_ray_actors["workers"]
-        num_gpus = len(gpu_actors)
-
-        guider, ray_actors = _normalize_grouped_guiders(guider, num_gpus)
-        ray_actors = initial_ray_actors
-        latent_image = _normalize_grouped_inputs(latent_image, num_gpus, "latent_image")
-        noise_list = _normalize_grouped_inputs(noise_list, num_gpus, "noise_list")
-
-        progress.reset_cancel()
-        futures = [
-            actor.custom_sampler_advanced.remote(
-                add_noise,
-                noise_list[i],
-                guider[i],
-                sampler,
-                sigmas,
-                latent_image[i],
-                sampling_patches=_extract_ray_actors_from_guider(guider[i]).get("sampling_patches", ()),
-            )
-            for i, actor in enumerate(gpu_actors)
-        ]
-        try:
-            results = _gather_with_progress(futures, ray_actors)
-        except Exception as exc:
-            _clear_ray_worker_vram_after_sampling(ray_actors, force=True)
-            _retire_actors_after_fatal(ray_actors, exc)
-            raise
-        _clear_ray_worker_vram_after_sampling(ray_actors)
-        outputs, denoised_outputs = _split_advanced_results(results)
-        return (outputs, denoised_outputs, ray_actors)
+class DPSamplerCustomAdvanced(UnifiedParallelSamplerCustomAdvanced):
+    grouped = False
 
 
-class DPSamplerCustom:
-    @classmethod
-    def INPUT_TYPES(s):
-        return {
-            "required": {
-                "ray_actors": ("RAY_ACTORS",),
-                "add_noise": ("BOOLEAN", {"default": True}),
-                "noise_list": ("NOISE",),
-                "cfg": (
-                    "FLOAT",
-                    {
-                        "default": 8.0,
-                        "min": 0.0,
-                        "max": 100.0,
-                        "step": 0.1,
-                        "round": 0.01,
-                    },
-                ),
-                "positive": ("CONDITIONING",),
-                "negative": ("CONDITIONING",),
-                "sampler": ("SAMPLER",),
-                "sigmas": ("SIGMAS",),
-                "latent_image": ("LATENT",),
-            }
-        }
-
-    RETURN_TYPES = ("LATENT", "RAY_ACTORS")
-    RETURN_NAMES = ("latent", "ray_actors")
-    OUTPUT_IS_LIST = (True, False)
-    INPUT_IS_LIST = True
-    FUNCTION = "ray_sample"
-    CATEGORY = "Raylight/extra/custom_sampling/samplers"
-
-    def ray_sample(
-        self,
-        ray_actors,
-        add_noise,
-        noise_list,
-        cfg,
-        positive,
-        negative,
-        sampler,
-        sigmas,
-        latent_image,
-    ):
-        ray_actors = ray_actors[0]
-        ray_actors = prepare_ray_model(ray_actors)
-        add_noise = add_noise[0]
-        cfg = cfg[0]
-        sampler = sampler[0]
-        sigmas = sigmas[0]
-
-        _free_host_models_if_contended(ray_actors)
-        gpu_actors = ray_actors["workers"]
-        num_gpus = len(gpu_actors)
-        # Replicate last item to fill remaining slots, or truncate if too many
-        if len(latent_image) < num_gpus:
-            latent_image = latent_image + [latent_image[-1]] * (num_gpus - len(latent_image))
-        elif len(latent_image) > num_gpus:
-            latent_image = latent_image[:num_gpus]
-        if len(positive) == 1:
-            positive = positive * num_gpus
-        if len(negative) == 1:
-            negative = negative * num_gpus
-        if len(noise_list) < num_gpus:
-            noise_list = noise_list + [noise_list[-1]] * (num_gpus - len(noise_list))
-        elif len(noise_list) > num_gpus:
-            noise_list = noise_list[:num_gpus]
-
-        # Each GPU gets its own noise/conditioning/latent — decoupled from FSDP sharding
-        progress.reset_cancel()
-        futures = [
-            actor.custom_sampler.remote(
-                add_noise,
-                noise_list[i],
-                cfg,
-                positive[i],
-                negative[i],
-                sampler,
-                sigmas,
-                latent_image[i],
-                sampling_patches=ray_actors.get("sampling_patches", ()),
-            )
-            for i, actor in enumerate(gpu_actors)
-        ]
-        try:
-            out = _gather_with_progress(futures, ray_actors)
-        except Exception as exc:
-            _clear_ray_worker_vram_after_sampling(ray_actors, force=True)
-            _retire_actors_after_fatal(ray_actors, exc)
-            raise
-        _clear_ray_worker_vram_after_sampling(ray_actors)
-        return (out, ray_actors)
+class DPSamplerCustom(UnifiedParallelSamplerCustom):
+    grouped = False
 
 
 class RayAddNoise:
