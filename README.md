@@ -119,14 +119,14 @@ python diag.py --benchmark --gpus 0,1      # A specific pair
 python diag.py --compare-p2p --gpus 0,1    # Current settings vs. NCCL P2P disabled
 ```
 
-More GPUs don't guarantee faster generation. P2P support tells you whether direct access is possible. The benchmark measures how quickly data actually moves between GPUs. PCIe slot width, topology, model size and sequence length all affect scaling.
+The benchmark measures how quickly data actually moves between GPUs. PCIe slot width, topology, model size and sequence length all affect scaling.
 
 | Goal | Where to start |
 |---|---|
 | Fit a model that exceeds one GPU's VRAM | FSDP. Check all-gather times for the cost of fetching weights. |
 | Speed up long sequences or high-resolution video | Ulysses (all-to-all) or Ring (send/receive). Compare warm runs of the same workflow. |
 | Run positive and negative guidance together | CFG parallelism when the workflow evaluates both branches. |
-| Generate more independent images or videos per hour | Data parallelism. Each GPU handles a separate job. |
+| Generate more independent images or videos per hour | Data parallelism. Each GPU handles a separate job. Or just start another Comfy on different GPU. |
 
 For a [GitHub issue](https://github.com/komikndr/raylight/issues), run `python diag.py --benchmark --report` and attach `raylight_diag.txt`. This also saves `raylight_diag.json` locally. Nothing is uploaded automatically.
 
