@@ -82,6 +82,7 @@ Raylight. Using Ray Worker to manage multi GPU sampler setup. With XDiT-XFuser a
 ## Table of Contents
 - [Raylight](#raylight)
 - [UPDATE](#update)
+- [First time using Raylight](#first-time-using-raylight)
 - [Documentation](#documentation)
 - [What exactly is Raylight](#what-exactly-is-raylight)
 - [Raylight vs MultiGPU vs ComfyUI Worksplit vs ComfyUI-Distributed](#raylight-vs-multigpu-vs-comfyui-worksplit-branch-vs-comfyui-distributed)
@@ -97,6 +98,37 @@ Raylight. Using Ray Worker to manage multi GPU sampler setup. With XDiT-XFuser a
 - [Installation](#installation)
 - [Support Me](#support)
 
+## First time using Raylight
+
+**Having trouble with Raylight? Run diagnostics.** From your ComfyUI folder, use the same Python environment that starts ComfyUI:
+
+```bash
+cd custom_nodes/raylight
+python diag.py
+```
+
+Raylight Diag checks dependencies, GPU visibility, peer-to-peer (P2P) access and Ray workers. It runs even if ComfyUI cannot load Raylight. It doesn't install packages or load models. See [Installation](#installation) if dependencies are missing.
+
+### Getting less speed than expected?
+
+Stop other GPU workloads first. Use the GPU numbers shown by `python diag.py`:
+
+```bash
+python diag.py --benchmark                 # All visible GPUs
+python diag.py --benchmark --gpus 0,1      # A specific pair
+python diag.py --compare-p2p --gpus 0,1    # Current settings vs. NCCL P2P disabled
+```
+
+More GPUs don't guarantee faster generation. P2P support tells you whether direct access is possible. The benchmark measures how quickly data actually moves between GPUs. PCIe slot width, topology, model size and sequence length all affect scaling.
+
+| Goal | Where to start |
+|---|---|
+| Fit a model that exceeds one GPU's VRAM | FSDP. Check all-gather times for the cost of fetching weights. |
+| Speed up long sequences or high-resolution video | Ulysses (all-to-all) or Ring (send/receive). Compare warm runs of the same workflow. |
+| Run positive and negative guidance together | CFG parallelism when the workflow evaluates both branches. |
+| Generate more independent images or videos per hour | Data parallelism. Each GPU handles a separate job. |
+
+For a [GitHub issue](https://github.com/komikndr/raylight/issues), run `python diag.py --benchmark --report` and attach `raylight_diag.txt`. This also saves `raylight_diag.json` locally. Nothing is uploaded automatically.
 
 ## Documentation
 
@@ -137,17 +169,12 @@ Its job is to split the model weights among GPUs.
 
 - **Raylight**
   Provides both tensor split in sequence parallelism (USP), CFG parallelism and model weight sharding (FSDP).
-  Your GPUs will 100% being used at the same time. In technical sense it _combine your VRAM_.
-  This enables efficient multi-GPU utilization and scales beyond single high-memory GPUs (e.g., RTX 4090/5090).
+  FSDP distributes model weights across GPUs. Speed depends on the workload and [inter-GPU communication](#first-time-using-raylight).
 
 ## RTM and Known Issues
 - Scroll further down for the installation guide.
 - Models without new ComfyUI quantization usually can be sharded using FSDP.
-- If there is an error about NCCL installation, install `nvidia-nccl-cu12==2.28.9`:
-  ```bash
-  pip install nvidia-nccl-cu12==2.28.9
-  ```
-  Raylight uses this NCCL library instead of the NCCL bundled with PyTorch.
+- For NCCL errors, [run diagnostics](#first-time-using-raylight) first. Check the NCCL runtime reported by PyTorch before changing packages.
 - By default, Ray workers use NCCL's normal transport selection, so P2P and shared-memory
   transports remain available when supported. Set the following variables to 1 only for
   troubleshooting to disable those transports if NCCL initialization or watchdog failures occur:
@@ -178,7 +205,7 @@ Its job is to split the model weights among GPUs.
 - **GPU Topology** is very important, not all PCIe in your motherboard is equal.
 - VRAM leakage, when using [Ring > 1 instead of Ulysses](https://github.com/feifeibear/long-context-attention/issues/112).
   Solution : just increase Ulysses degree for now.
-- The PyTorch **NCCL** version will be replaced to `2.28.9` to fix issues with FP8 communication.
+- For FP8 FSDP communication issues on **CUDA 12**, `nvidia-nccl-cu12==2.28.9` was used as a workaround. Check compatibility with your PyTorch build first.
 - The PyTorch version will be `2.8.1` due to relaxed `dtype` constraints when using FSDP. You can still use `2.7.1`
   or earlier. However, FSDP will not be function correctly in those versions.
 
@@ -480,23 +507,13 @@ https://github.com/user-attachments/assets/d5e262c7-16d5-4260-b847-27be2d809920
 1. Clone this repository under `ComfyUI/custom_nodes`.
 2. `cd raylight`
 3. Install dependencies:
-   your_python_env - pip install -r requirements.txt
-4. Install `pip install nvidia-nccl-cu12==2.28.9`, this is only needed if you are using FSDP with fp8 models with Nvidia GPUs
-5. Install FlashAttention 2 (optional):
-   - Option A (NOT recommended due to long build time):
-     pip install flash-attn --no-build-isolation
-   - Option B (recommended, use prebuilt wheel):
-     For Torch 2.8:
-       ```bash
-       wget https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.3.14/flash_attn-2.8.2+cu128torch2.7-cp311-cp311-linux_x86_64.whl -O flash_attn-2.8.2+cu128torch2.7-cp311-cp311-linux_x86_64.whl
-       ```
-       ```bash
-       pip install flash_attn-2.8.2+cu128torch2.7-cp311-cp311-linux_x86_64.whl`
-       ```
-     For other versions, check:
-        https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/
-6. Attention backend can be install like any other libs e.g: SageAttn, AITER, FA3 (optional)
-7. Restart ComfyUI.
+   ```bash
+   python -m pip install -r requirements.txt
+   python diag.py
+   ```
+4. Restart ComfyUI.
+
+FlashAttention, SageAttention and AITER are optional. Start with PyTorch attention. If you later install a [prebuilt FlashAttention wheel](https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/), match your Python, PyTorch, CUDA and platform versions.
 
 **ComfyUI Manager**
 1. Find raylight in the manager and install it.

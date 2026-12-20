@@ -1,9 +1,25 @@
 {
   "id": "b590dcc4-90de-4786-b0a4-6b9020fb3eb3",
   "revision": 0,
-  "last_node_id": 50,
+  "last_node_id": 51,
   "last_link_id": 48,
   "nodes": [
+    {
+      "id": 51,
+      "type": "MarkdownNote",
+      "title": "First time using Raylight",
+      "pos": [1085, 170],
+      "size": [300, 100],
+      "flags": {},
+      "order": 21,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "Having trouble with Raylight? [Run diagnostics](https://github.com/komikndr/raylight/tree/dev#first-time-using-raylight).\n\nIn `custom_nodes/raylight`, run `python diag.py` with ComfyUI's Python."
+      ]
+    },
     {
       "id": 20,
       "type": "CLIPTextEncode",
