@@ -35,10 +35,15 @@ class SolAttention:
         return padded
 
 
-def patch_sol_attention(model, *, start_percent, end_percent, dense_blocks, **options):
+def patch_sol_attention(model, *, start_percent, end_percent, dense_blocks, method="sol-attn", keep_percent=20.0, **options):
     from comfy_extras import nodes_sparse_attention as sparse
 
-    options.update(topk_ratio=0.0, vsa=False, spark_attn=False, dense_blocks=sparse.parse_block_list(dense_blocks))
+    spark_attn = method == "spark-attn"
+    options.update(topk_ratio=keep_percent / 100.0 if spark_attn else 0.0, vsa=False,
+                   spark_attn=spark_attn, dense_blocks=sparse.parse_block_list(dense_blocks))
+    if spark_attn:
+        options["extra_tokens"] = 0
+
     if model.get_attachment("raylight_model_options") is None:
         return sparse.apply_block_sparse_attention(model, start_percent=start_percent, end_percent=end_percent, **options)
 

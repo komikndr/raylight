@@ -565,26 +565,32 @@ class RayBlockSparseAttention(io.ComfyNode):
     def define_schema(cls):
         actors = io.Custom("RAY_ACTORS")
         return io.Schema(
-            node_id="RayBlockSparseAttention", display_name="Block Sparse Attention (Sol-Attn) (Ray)",
+            node_id="RayBlockSparseAttention", display_name="Model Sparse Attention (Ray)",
             category="Raylight/extra", is_experimental=True,
-            description="Use Comfy Kitchen Sol-Attn for long sequences. USP supports MiniMax H3 and WAN self-attention with ring_degree=1.",
+            search_aliases=["Block Sparse Attention (Sol-Attn) (Ray)", "Spark-Attn"],
+            description="Use Comfy Kitchen Sol-Attn or Spark-Attn for long sequences. USP supports MiniMax H3 and WAN self-attention with ring_degree=1.",
             inputs=[
                 actors.Input("ray_actors"),
-                io.Float.Input("tau", default=1.3, min=0.0, max=4.0, step=0.05),
+                io.Float.Input("tau", default=1.3, min=0.0, max=4.0, step=0.05,
+                               tooltip="Sol-Attn only. Higher thresholds keep fewer blocks exact."),
                 io.Float.Input("start_percent", default=0.0, min=0.0, max=1.0, step=0.01),
                 io.Float.Input("end_percent", default=1.0, min=0.0, max=1.0, step=0.01),
                 io.String.Input("dense_blocks", default="", advanced=True),
                 io.Int.Input("min_tokens", default=12288, min=0, max=1 << 20, step=512, advanced=True),
-                io.Int.Input("extra_tokens", default=256, min=0, max=256, step=64, advanced=True),
+                io.Int.Input("extra_tokens", default=256, min=0, max=256, step=64, advanced=True,
+                             tooltip="Sol-Attn only. Extra tokens to attend exactly outside the selected blocks."),
                 io.Combo.Input("sink_conditioning", options=["exact_kv_and_rows", "exact_kv", "off"], advanced=True),
                 io.Boolean.Input("verbose", default=False, advanced=True),
+                io.Combo.Input("method", options=["sol-attn", "spark-attn"], default="sol-attn", optional=True),
+                io.Float.Input("keep_percent", default=20.0, min=0.5, max=95.0, step=0.5, optional=True,
+                               tooltip="Spark-Attn only. Percentage of key blocks kept exact after grouping similar keys."),
             ], outputs=[actors.Output()],
         )
 
     @classmethod
     def execute(cls, ray_actors, **options):
         if ray_actors["config"].worker.parallel.ring_degree > 1:
-            raise ValueError("Sol-Attn requires ring_degree=1.")
+            raise ValueError("Sparse attention requires ring_degree=1.")
         patch = partial(patch_sol_attention, **options)
         return io.NodeOutput({**ray_actors, "sampling_patches": (*ray_actors.get("sampling_patches", ()), patch)})
 
