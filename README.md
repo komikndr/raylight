@@ -4,9 +4,7 @@ Raylight. Using Ray Worker to manage multi GPU sampler setup. With XDiT-XFuser a
 
 *"Why buy 5090 when you can buy 2x5070s"-Komikndr*
 
-[![Deploy on Runpod](https://img.shields.io/badge/Deploy_on-Runpod-673AB7?style=for-the-badge)](https://console.runpod.io/hub/template/b5e3loelx8?ref=yruu07gh)
-
-The template includes ComfyUI, Raylight and example workflows. Open ComfyUI on port `8188` or run `raylight list` in a JupyterLab terminal on port `8888` to choose a model to download.
+[![Deploy on Runpod](https://img.shields.io/badge/Deploy_on-Runpod-673AB7?style=for-the-badge)](https://console.runpod.io/hub/template/b5e3loelx8?ref=yruu07gh) [![Container Image | GHCR](https://img.shields.io/badge/Container_Image-GHCR-24292f?style=for-the-badge)](https://github.com/komikndr/raylight-runpod/pkgs/container/raylight-runpod)
 
 ## UPDATE
 
