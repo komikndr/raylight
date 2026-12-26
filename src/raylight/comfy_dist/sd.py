@@ -518,6 +518,7 @@ def load_lora_for_models_quantized(model, lora, strength_model, dynamic_sidecar=
     new_modelpatcher = model.clone()
 
     grouped_adapters = {}
+    config_patches = {}
     diff_groups = {}
     unsupported_keys = []
     adapter_counts = {}
@@ -572,6 +573,10 @@ def load_lora_for_models_quantized(model, lora, strength_model, dynamic_sidecar=
                 function = loaded_key[2]
 
         if not isinstance(key, str):
+            continue
+
+        if isinstance(patch_data, tuple) and patch_data[0] == "config":
+            config_patches[key] = patch_data
             continue
 
         patch_name = getattr(patch_data, "name", None)
@@ -741,6 +746,9 @@ def load_lora_for_models_quantized(model, lora, strength_model, dynamic_sidecar=
 
     manager = comfy.weight_adapter.BypassInjectionManager()
     loaded_keys = set(materialized_keys)
+    if config_patches:
+        # Configurable modules are replaced by the patcher, not by weight bypass hooks.
+        loaded_keys.update(new_modelpatcher.add_patches(config_patches, strength_model))
     for key, entries in sidecar_groups.items():
         for item in entries:
             loaded_keys.update(item.get("handled_keys", {item["key"]}))
@@ -822,7 +830,7 @@ def load_lora_for_models_quantized(model, lora, strength_model, dynamic_sidecar=
             len(function_keys),
             _sample_keys(function_keys),
         )
-    if len(loaded) > 0 and hook_count == 0 and not fallback_to_patches and not materialized_keys:
+    if len(loaded) > len(config_patches) and hook_count == 0 and not fallback_to_patches and not materialized_keys:
         logging.warning("[Raylight LoRA][%s] loaded patches are nonzero but created bypass hooks=0", mode)
 
     new_modelpatcher.set_injections("quantized_lora_bypass", injections)

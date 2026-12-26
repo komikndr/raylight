@@ -27,13 +27,15 @@ def _target_attention(q, k, v, heads, prefix_kv, target_len, transformer_options
 
 
 def usp_dit_forward(self, x, timesteps, context, ref_latents=None, image_slots=None, transformer_options={}, **kwargs):
-    b, _, h, w = x.shape
+    b = x.shape[0]
+    h, w = x.shape[-2:]
+    targets = x.shape[2] if x.ndim == 5 else 1
     dtype = x.dtype
     ref_latents = list(ref_latents or [])
     image_slots = list(image_slots or [])
 
     hidden_states, pe, segments = self.build_sequence(x, context, ref_latents, image_slots)
-    prefix_len = hidden_states.shape[1] - h * w
+    prefix_len = hidden_states.shape[1] - targets * h * w
     patches = transformer_options.get("patches", {})
     for p in patches.get("post_input", []):
         out = p({"img": hidden_states, "pe": pe, "transformer_options": transformer_options})
@@ -49,9 +51,9 @@ def usp_dit_forward(self, x, timesteps, context, ref_latents=None, image_slots=N
     if tiling:
         from comfy.ldm.modules.torus import torus_layout
         image_starts = [start for start, _, mask in segments if mask is None]
-        grids = [(prefix_len, 1)] + [(start, 1) for start, ref in zip(image_starts, ref_latents) if ref.shape[-2:] == (h, w)]
+        grids = [(prefix_len, targets)] + [(start, 1) for start, ref in zip(image_starts, ref_latents) if ref.shape[-2:] == (h, w)]
         texts = [(start, end) for start, end, mask in segments if mask is not None]
-        layout = torus_layout(hidden_states.shape[1], grids, texts, (1, h, w), tiling, pe[0, -h * w:, 0], q_start=prefix_len)
+        layout = torus_layout(hidden_states.shape[1], grids, texts, (targets, h, w), tiling, pe[0, prefix_len:prefix_len + h * w, 0], q_start=prefix_len)
         transformer_options = dict(transformer_options, torus=[layout])
     prefix = hidden_states[:, :prefix_len]
     prefix_pe = pe[:, :prefix_len]
@@ -111,4 +113,4 @@ def usp_dit_forward(self, x, timesteps, context, ref_latents=None, image_slots=N
         target = get_sp_group().all_gather(target.contiguous(), dim=1)[:, :target_len]
         target = self.norm_out(target, temb[:-1])
         target = self.proj_out(target)
-        return target.transpose(1, 2).reshape(b, self.out_channels, h, w)
+        return target.transpose(1, 2).reshape(b, self.out_channels, *x.shape[2:])
